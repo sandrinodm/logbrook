@@ -274,7 +274,59 @@ The `json_profile` setting decides how the `log` line is read:
 
 `json_auto` maps level names, ignoring case: trace 10, debug 20, info 30, warn or warning 40, error 50, fatal or critical 60. Anything else gets `default_level`. Both JSON profiles also read `logger` or `name`, a nonnegative integer `pid`, and `service`.
 
-A line that isn't a JSON object with a message keeps the original line, including whitespace and stack traces. When parsing changes the message, the original line is also stored in `attributes.docker.log`.
+A line that isn't a JSON object with a message keeps the original line, including whitespace and stack traces. With a JSON profile, a line that parses as a JSON object has its fields stored as one object under `attributes.application` (under `attributes.docker.parsed_application` for a typed record), and `attributes.logbrook.parse_status` says how the line was read: `structured`, `json_without_message`, `json_depth_limit`, `text` or `fragment`. When parsing changes the message, the route's `original_line` option decides whether the original line is also stored in `attributes.docker.log`.
+
+### Original line
+
+A parsed JSON line holds the same information twice: once as the message and the application's fields, and once as the raw line. The `original_line` route option decides when the raw line is kept:
+
+```toml
+original_line = "on_parse_failure"   # default; or "always"
+```
+
+| `original_line` | `attributes.docker.log` |
+| --- | --- |
+| `on_parse_failure` (default) | Left out of an event whose line was parsed without loss. Kept otherwise. |
+| `always` | Kept whenever parsing changed the message. |
+
+With `on_parse_failure`, an event whose line was parsed as a JSON object with a message and without loss has no `attributes.docker.log`. It gets `attributes.logbrook.original_line = "omitted"` instead, so you can tell an omitted line from one that was never stored.
+
+Logbrook keeps the line, with no marker, when parsing would change what the line says:
+
+- An integer is outside the range of a signed or unsigned 64-bit integer.
+- A number with a fraction or exponent would not print back with the same digits after being stored as a 64-bit float. A number like `0.1` or `1e3` doesn't count, because it's stored as the same number.
+- An object repeats a key. Parsing keeps only the last value.
+- The record is a typed record, which Logbrook preserves with `msgpack_typed_v1`. See [Binary and unusual records](#binary-and-unusual-records).
+
+Lines that were not parsed as a JSON object with a message, such as text lines, fragments, lines over the depth limit and JSON without a message, never had a second copy: the message already is the line, so `attributes.docker.log` is not stored for them in either mode.
+
+The stored fields are equivalent to the line but not byte for byte. Whitespace, key order and string escapes are not kept. If you need the exact bytes of every line, set `original_line = "always"`, which restores the behavior of releases before 0.5.0. The option applies to events received after the change. Events stored earlier are not rewritten. Generic routes are not affected.
+
+### Application attributes
+
+By default the application's fields stay together under `attributes.application`. [Attribute filters](/query/attribute-filters/) match only top-level attributes, so a field such as `runId` can't be filtered there. To store the fields at the top level of `attributes` instead, set `application_attributes` on the route (available since 0.4.0):
+
+```toml
+application_attributes = "top_level"   # default: "nested"
+```
+
+With `top_level`, a field like `runId` is stored at `attributes.runId`, and `attributes.application` is removed. The message, level, logger, pid, service and application time are derived as before. On a Docker route, the fields are the top-level keys of the JSON log line, so the line must parse as a JSON object (`parse_status` is `structured` or `json_without_message`).
+
+Logbrook writes `forward`, `docker` and `logbrook` at the top level itself. An application field with one of those names is stored in `attributes.logbrook.conflicting_fields` instead. A field named `application` is an ordinary field and is stored at `attributes.application`.
+
+Each event that is moved gets `attributes.forward.application_attributes = "top_level"`. These events are left as the default layout produces them, with no marker:
+
+- Typed records preserved with `msgpack_typed_v1`.
+- Docker events whose log line isn't parsed as a JSON object: text lines, fragments and lines over the depth limit.
+- Records on Docker routes that aren't Docker records. They're stored as generic records with `attributes.logbrook.docker_status = "generic_fallback"`.
+
+Only the top-level keys of the record or JSON line move. Nested objects stay as they are. The option applies to events received after the change. Events stored earlier are not rewritten. The new keys count toward the same size limits as any other attribute.
+
+Fields that move become ordinary attributes. Fields such as `msg`, `level`, `time` and `service` are separate from the event's own message, level, timestamp and service. A filter on the attribute `level` matches that field's value only. It is not a severity filter; use `min_level` for that.
+
+On a Docker route with `json_profile = "text"` (the default), the log line isn't parsed, so no fields move. Generic routes move the record's fields whatever `json_profile` says. `original_line` works the same with either value.
+
+Numbers keep the value they have after projection. A MessagePack `float32` is stored widened to `float64`, so `0.1` sent as `float32` is stored as `0.10000000149011612`, and an equality filter on `0.1` doesn't match it.
 
 ### Service, host and time
 

@@ -88,7 +88,7 @@ docker run -d --name logbrook-restore \
   -v logbrook_restore:/data \
   -e LOGBROOK_INGEST_TOKEN \
   -e LOGBROOK_READ_TOKEN \
-  ghcr.io/sandrinodm/logbrook:0.3.0
+  ghcr.io/sandrinodm/logbrook:0.5.0
 ```
 </Step>
 <Step title="Verify before switching producers">
@@ -127,8 +127,15 @@ Stop the service, switch the image tag, and start it again. Pin the tag; see [Re
 
 To roll back, restore the pre-upgrade backup together with the previous binary or image. Do not run the previous binary on data the new version already migrated.
 
+### Forward route changes
+
+These releases changed how Forward Docker routes store events. Neither change needs a data migration, and neither rewrites events already stored.
+
+- **0.5.0:** a Docker route no longer stores the original log line in `attributes.docker.log` when a JSON line was parsed without loss. The event gets `attributes.logbrook.original_line = "omitted"` instead. Lines that parsing would change, such as an integer outside the 64-bit range or an object with a repeated key, still keep the line. This is the new default, `original_line = "on_parse_failure"`. To keep the old behavior, set `original_line = "always"` on the route. Check any query, export or script that reads `attributes.docker.log` before you upgrade. See [original line](/send-logs/docker-forward/#original-line).
+- **0.4.0:** the new route option `application_attributes` can store the application's fields at the top level of `attributes`, where attribute filters can match them. The default, `nested`, keeps the previous layout, so nothing changes unless you set `top_level`. See [application attributes](/send-logs/docker-forward/#application-attributes).
+
 <Aside type="note" title="Pre-release software">
-Logbrook is at version 0.3.0 and its APIs and storage formats may change before a stable release. Read the release notes before each upgrade.
+Logbrook is at version 0.5.0 and its APIs and storage formats may change before a stable release. Read the release notes before each upgrade.
 </Aside>
 
 ## Next steps

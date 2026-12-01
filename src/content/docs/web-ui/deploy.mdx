@@ -27,7 +27,7 @@ If you run the server with the [Compose deployment](/get-started/docker-compose/
 
     ```yaml title="compose.yaml (add to services)"
       logbrook-ui:
-        image: ${LOGBROOK_UI_IMAGE:-ghcr.io/sandrinodm/logbrook-ui:0.3.0}
+        image: ${LOGBROOK_UI_IMAGE:-ghcr.io/sandrinodm/logbrook-ui:0.5.0}
         ports:
           - "127.0.0.1:3000:3000"
         environment:
@@ -75,7 +75,7 @@ docker run --detach --name logbrook-ui \
   --env LOGBROOK_URL=http://logbrook:3100 \
   --env LOGBROOK_READ_TOKEN \
   --env ALLOWED_HOSTS=localhost \
-  ghcr.io/sandrinodm/logbrook-ui:0.3.0
+  ghcr.io/sandrinodm/logbrook-ui:0.5.0
 ```
 
 `--env LOGBROOK_READ_TOKEN` without a value passes the variable from your shell, so the token stays out of the command line; load it first, for example with `set -a; . ./.env; set +a`. Add `--env LOGBROOK_ADMIN_TOKEN` to enable index management. The container doesn't read a `.env` file itself: pass every variable with `--env` or `--env-file`.
@@ -83,8 +83,8 @@ docker run --detach --name logbrook-ui \
 For a reproducible deployment, pull by digest instead of by tag:
 
 ```sh
-docker pull ghcr.io/sandrinodm/logbrook-ui:0.3.0
-docker image inspect --format '{{index .RepoDigests 0}}' ghcr.io/sandrinodm/logbrook-ui:0.3.0
+docker pull ghcr.io/sandrinodm/logbrook-ui:0.5.0
+docker image inspect --format '{{index .RepoDigests 0}}' ghcr.io/sandrinodm/logbrook-ui:0.5.0
 ```
 
 Then run `ghcr.io/sandrinodm/logbrook-ui@sha256:<digest>`.

@@ -11,6 +11,8 @@ Terms are in alphabetical order.
 
 **Admin token.** A credential that manages indexes (list, show, create, delete) and nothing else. It cannot read or ingest events. See [credentials and roles](/configure/credentials/).
 
+**Application attributes.** A Forward route option. `nested` (the default) keeps an application's fields under `attributes.application`. `top_level` stores them directly under `attributes`, where attribute filters can match them. See [application attributes](/send-logs/docker-forward/#application-attributes).
+
 **Archive.** A Parquet file holding older events. Archived events stay searchable alongside recent ones until they expire. See [archives and retention](/concepts/archives-and-retention/).
 
 **Attribute.** A custom field of an event. Every top-level key of an ingested event that is not a built-in field is stored under `attributes`. See [attribute filters](/query/attribute-filters/).
@@ -46,6 +48,8 @@ Terms are in alphabetical order.
 **Logger.** The name of the component that wrote the event, taken from the `name` field of a Pino-style event. Returned as `logger`.
 
 **NDJSON.** Newline-delimited JSON, one event per line. Accepted by ingestion with `Content-Type: application/x-ndjson` and by `logbrook import --ndjson`. See [send logs over HTTP](/send-logs/http/).
+
+**Original line.** A Docker route option, `original_line`. By default (`on_parse_failure`) a JSON log line that was parsed without loss is not stored a second time in `attributes.docker.log`. `always` keeps it. See [original line](/send-logs/docker-forward/#original-line).
 
 **Pino.** A Node.js logger whose output (`time`, `level`, `msg`, `name`, `hostname`) maps directly to Logbrook's fields. See [Node.js with Pino](/send-logs/pino/).
 

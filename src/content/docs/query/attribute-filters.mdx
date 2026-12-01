@@ -86,7 +86,7 @@ A key names a property directly under `attributes`. Dots, slashes, tildes, dolla
 Two kinds of field are out of reach:
 
 - An `attributes` object in the input stays nested at `attributes.attributes`.
-- Events received over Fluent Forward keep their application fields under `attributes.application`. See [Docker and Fluent Forward](/send-logs/docker-forward/).
+- Events received over Fluent Forward keep their application fields under `attributes.application` by default. To make those fields filterable, set `application_attributes = "top_level"` on the Forward route. The fields are then stored directly under `attributes`, for events received after the change. See [application attributes](/send-logs/docker-forward/#application-attributes).
 
 ## Limits
 

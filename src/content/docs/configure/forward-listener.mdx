@@ -167,6 +167,8 @@ A route matches the Forward tag of an envelope. Routes on the same listener can'
 | `index` | string | required | Destination index. |
 | `normalizer` | string | `generic` | `generic` or `docker`. |
 | `json_profile` | string | `text` | `text`, `pino` or `json_auto`. Used by the `docker` normalizer. |
+| `application_attributes` | string | `nested` | `nested` keeps the application's fields together under `attributes.application`. `top_level` stores them directly under `attributes`, where [attribute filters](/query/attribute-filters/) can match them. Available since 0.4.0. |
+| `original_line` | string | `on_parse_failure` | Docker routes only. `on_parse_failure` leaves `attributes.docker.log` out of events whose JSON line was parsed without loss and sets `attributes.logbrook.original_line = "omitted"`. `always` keeps the line whenever parsing changed the message. Available since 0.5.0. |
 | `service` | string | none | Service stored on every event. Takes precedence over `service_from`. |
 | `service_from` | string | none | `tag_suffix` uses the part of the tag after `tag_prefix`. Not allowed with an exact `tag`. |
 | `host` | string | none | Host stored on every event. The host never comes from the peer address. |
@@ -176,7 +178,20 @@ A route matches the Forward tag of an envelope. Routes on the same listener can'
 | `application_time_field` | string | none | Record field holding the application's timestamp. Set together with `application_time_format`. |
 | `application_time_format` | string | none | `unix_ms` or `unix_seconds`. |
 
-How these settings shape events is described in [Docker and Fluent Forward](/send-logs/docker-forward/#how-records-become-events).
+For example, a Docker route that stores the application's fields at the top level and always keeps the original log line:
+
+```toml
+[[forward.routes]]
+listener = "docker-local"
+tag_prefix = "application."
+index = "application"
+normalizer = "docker"
+json_profile = "json_auto"
+application_attributes = "top_level"
+original_line = "always"
+```
+
+How these settings shape events is described in [Docker and Fluent Forward](/send-logs/docker-forward/#how-records-become-events), including [original line](/send-logs/docker-forward/#original-line) and [application attributes](/send-logs/docker-forward/#application-attributes).
 
 ## Limits and timeouts
 
