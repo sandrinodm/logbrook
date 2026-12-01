@@ -9,7 +9,7 @@ use forward::{
     decode::{decode_frame, decode_value},
     normalize::{
         ApplicationAttributes, JsonProfile, NormalizationOptions, NormalizationProfile,
-        normalize_envelope,
+        OriginalLine, normalize_envelope,
     },
     protocol::{CodecLimits, DecodedFrame, ForwardEnvelope, ProtocolError},
 };
@@ -84,8 +84,13 @@ pub fn check_normalization(
         _ => panic!("top_level normalization is not deterministic"),
     }
 
+    let always = NormalizationOptions {
+        original_line: OriginalLine::Always,
+        ..options.clone()
+    };
     let first = normalize_envelope(envelope, &options);
     check_top_level(&first, &first_top_level, profile);
+    check_original_line(&first, &normalize_envelope(envelope, &always));
     let second = normalize_envelope(envelope, &options);
     match (first, second) {
         (Ok(first), Ok(second)) => {
@@ -197,4 +202,87 @@ fn check_top_level(
             }
         }
     }
+}
+
+/// Checks that the default `original_line` result differs from the `always` one only where a
+/// line was omitted, and that an omitted line is one the stored fields still say everything about.
+///
+/// `always` keeps lines that the default drops, so it can fail on the normalized-size limit where
+/// the default succeeded. The marker the default adds can also outweigh a very short omitted line,
+/// so the default can fail where `always` succeeded. Every other difference is a failure.
+fn check_original_line(
+    default: &Result<Vec<crate::model::NormalizedEvent>, ProtocolError>,
+    always: &Result<Vec<crate::model::NormalizedEvent>, ProtocolError>,
+) {
+    let size_limit = ProtocolError::Limit("normalized envelope");
+    if default.as_ref().err() == Some(&size_limit) || always.as_ref().err() == Some(&size_limit) {
+        return;
+    }
+    let (default, always) = match (default, always) {
+        (Ok(default), Ok(always)) => (default, always),
+        (Err(default), Err(always)) => {
+            assert_eq!(default, always);
+            return;
+        }
+        (Ok(_), Err(error)) => panic!("always failed where the default succeeded: {error:?}"),
+        (Err(_), Ok(_)) => panic!("always succeeded where the default failed"),
+    };
+    assert_eq!(default.len(), always.len());
+
+    for (stored, kept) in default.iter().zip(always) {
+        assert_eq!(stored.message, kept.message);
+        assert!(kept.attributes["logbrook"].get("original_line").is_none());
+
+        let mut expected = kept.attributes.clone();
+        if stored.attributes["logbrook"].get("original_line").is_some() {
+            assert_eq!(stored.attributes["logbrook"]["original_line"], "omitted");
+            assert_eq!(stored.attributes["logbrook"]["parse_status"], "structured");
+
+            // The omitted line is the one `always` kept, and its object is what the event holds.
+            let line = kept.attributes["docker"]["log"].as_str().unwrap();
+            let parsed: Json = serde_json::from_str(line).unwrap();
+            assert_eq!(parsed, stored.attributes["application"]);
+
+            // Parsing kept every key: a repeated key would leave fewer entries than the line has.
+            assert_eq!(entries(&parsed), keys_in(line));
+
+            expected["docker"].as_object_mut().unwrap().remove("log");
+            expected["logbrook"]["original_line"] = Json::from("omitted");
+        }
+        assert_eq!(stored.attributes, expected);
+    }
+}
+
+/// How many object entries `value` holds at any depth.
+fn entries(value: &Json) -> usize {
+    match value {
+        Json::Object(map) => map.len() + map.values().map(entries).sum::<usize>(),
+        Json::Array(items) => items.iter().map(entries).sum(),
+        _ => 0,
+    }
+}
+
+/// How many object keys the JSON text `line` writes, counted as the colons outside strings.
+fn keys_in(line: &str) -> usize {
+    let mut keys = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    for byte in line.bytes() {
+        if quoted {
+            match (escaped, byte) {
+                (true, _) => escaped = false,
+                (false, b'\\') => escaped = true,
+                (false, b'"') => quoted = false,
+                _ => {}
+            }
+        } else {
+            match byte {
+                b'"' => quoted = true,
+                b':' => keys += 1,
+                _ => {}
+            }
+        }
+    }
+
+    keys
 }

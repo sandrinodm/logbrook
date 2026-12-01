@@ -45,16 +45,24 @@ def _map(*pairs):
     return bytes([0x80 | len(pairs)]) + b"".join(_str(k) + v for k, v in pairs)
 
 
-# Message-mode envelopes whose records reach the `top_level` lifting path: a Docker
+# Message-mode envelopes. The first two reach the `top_level` lifting path: a Docker
 # record whose JSON log line has a reserved key (`docker`) next to ordinary keys,
 # and a generic record with a nested `application` field.
 docker_line = '{"msg":"started","level":30,"runId":"r1","docker":"x","application":{"a":1}}'
-docker_record = _map(
-    ("container_id", _str("abc")),
-    ("container_name", _str("/worker")),
-    ("source", _str("stdout")),
-    ("log", _str(docker_line)),
-)
+
+
+def _docker_record(line):
+    return _map(
+        ("container_id", _str("abc")),
+        ("container_name", _str("/worker")),
+        ("source", _str("stdout")),
+        ("log", _str(line)),
+    )
+
+
+docker_record = _docker_record(docker_line)
+# A JSON line that parsing would change: a repeated key and an integer past u64.
+lossy_record = _docker_record('{"msg":"x","a":1,"a":2,"id":18446744073709551616}')
 generic_record = _map(
     ("message", _str("started")),
     ("runId", _str("r1")),
@@ -64,6 +72,7 @@ generic_record = _map(
 for name, tag, record in (
     ("lift_docker_json", "docker.worker", docker_record),
     ("lift_generic_reserved", "app.api", generic_record),
+    ("lossy_docker_json", "docker.worker", lossy_record),
 ):
     wire = bytes([0x94]) + _str(tag) + bytes([0]) + record + _map(("chunk", _str("c1")))
     for target in ("envelope", "docker_normalize"):

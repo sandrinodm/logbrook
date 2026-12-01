@@ -36,6 +36,7 @@ json_profile = "json_auto"
 service_from = "tag_suffix"
 host = "application-host"
 # application_attributes = "top_level"   # see Application attributes below
+# original_line = "always"               # see Original line below
 ```
 
 Routes and principals can only name indexes declared under `[indexes.<name>]`,
@@ -176,8 +177,8 @@ warn or warning 40, error 50, fatal or critical 60. Anything else gets
 `default_level`. Both JSON profiles also read `logger` or `name`, a nonnegative
 integer `pid`, and `service`. A line that isn't a JSON object with a message
 keeps the original line, including whitespace and stack traces. When parsing
-changes the message, the original line is also stored in
-`attributes.docker.log`.
+changes the message, `original_line` decides whether the original line is also
+stored in `attributes.docker.log`. See [Original line](#original-line).
 
 The stored service is the first that is set of: the route's `service` or the
 tag suffix (`service_from = "tag_suffix"`, not allowed on exact `tag` routes),
@@ -197,6 +198,52 @@ Docker splits long lines into partial messages. A record with any `partial_*`
 field is stored as its own event without JSON parsing, with `partial_id`,
 `partial_ordinal`, `partial_last`, the original fields and a validity flag in
 `attributes.docker.fragment`.
+
+### Original line
+
+When a Docker route parses a JSON log line, the message and the application's
+fields hold what the line said, so storing the line a second time roughly
+doubles the size of the event. The `original_line` option on the route decides
+when the line is kept:
+
+```toml
+original_line = "on_parse_failure"   # default; or "always"
+```
+
+| `original_line` | `attributes.docker.log` |
+| --- | --- |
+| `on_parse_failure` (default) | Stored only when parsing changed the message and the line was not parsed without loss |
+| `always` | Kept whenever parsing changed the message |
+
+With `on_parse_failure`, Logbrook leaves out `attributes.docker.log` only when
+the event has `attributes.logbrook.parse_status` set to `structured` and the
+parsed fields still say everything the line did. It then sets
+`attributes.logbrook.original_line` to `omitted`, so you can tell an omitted
+line from one that was never stored. Every other event keeps the line, with no
+marker:
+
+- Text lines, fragments, lines over the depth limit and lines that are JSON
+  without a message (`parse_status` is `text`, `fragment`, `json_depth_limit`
+  or `json_without_message`). The message already is the line for these, so
+  `attributes.docker.log` isn't stored for them in either mode.
+- Lines where parsing would change what the line says: an integer outside the
+  range of a signed or unsigned 64-bit integer, a number with a fraction or
+  exponent that a 64-bit float doesn't store with the same digits, or an object
+  that repeats a key (parsing keeps only the last value). The line is kept
+  because it's the only place that holds the original.
+- Records that Logbrook preserves with `msgpack_typed_v1`. See
+  [MessagePack preservation](#messagepack-preservation).
+
+The parsed fields are equivalent to the line but not byte for byte: whitespace,
+key order and string escapes are not kept. A float like `0.1` or `1e3` counts
+as kept, because it's stored as the same number. If you need the exact bytes of
+every line, set `original_line = "always"`, which stores the line whenever
+parsing changed the message, as releases before this option did. The option
+applies to events received after the change. Events stored earlier are not
+rewritten.
+
+Generic routes and typed records are not affected, and `application_attributes`
+works the same with either value.
 
 ### Application attributes
 

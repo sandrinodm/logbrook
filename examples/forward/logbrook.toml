@@ -26,5 +26,9 @@ json_profile = "json_auto"
 # Uncomment to store application fields at the top level, where attribute
 # filters can match them. The default is "nested". See docs/FORWARD.md.
 # application_attributes = "top_level"
+# By default a JSON log line that parsed without loss is not stored a second
+# time in attributes.docker.log. Uncomment to always keep it. See
+# docs/FORWARD.md.
+# original_line = "always"
 service_from = "tag_suffix"
 host = "docker-host"

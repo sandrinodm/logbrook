@@ -1,5 +1,7 @@
 //! Typed receiver configuration. Secrets are references and never implement Debug.
-pub use super::normalize::{ApplicationAttributes, JsonProfile, NormalizationProfile};
+pub use super::normalize::{
+    ApplicationAttributes, JsonProfile, NormalizationProfile, OriginalLine,
+};
 use super::{
     FRAME_PEAK_MULTIPLIER, READ_SCRATCH_BYTES, UNIX_MODE_ALLOWED_BITS, UNIX_MODE_REQUIRED_BITS,
 };
@@ -363,6 +365,9 @@ pub struct RouteConfig {
     /// Where application fields are stored: `nested` under `attributes.application`, or
     /// `top_level` directly under `attributes`.
     pub application_attributes: ApplicationAttributes,
+    /// When a Docker event keeps the original log line: `on_parse_failure` leaves it out once
+    /// parsing lost nothing, and `always` keeps it whenever parsing changed the message.
+    pub original_line: OriginalLine,
     /// Service label to store. Takes precedence over `service_from`.
     pub service: Option<String>,
     /// Derives the service from the tag, currently only `tag_suffix`.
@@ -1183,6 +1188,17 @@ mod hostname_tests {
             ApplicationAttributes::TopLevel
         );
         assert!(toml::from_str::<RouteConfig>(r#"application_attributes = "bogus""#).is_err());
+
+        let route: RouteConfig = toml::from_str("").unwrap();
+        assert_eq!(route.original_line, OriginalLine::OnParseFailure);
+
+        let route: RouteConfig = toml::from_str(r#"original_line = "on_parse_failure""#).unwrap();
+        assert_eq!(route.original_line, OriginalLine::OnParseFailure);
+
+        let route: RouteConfig = toml::from_str(r#"original_line = "always""#).unwrap();
+        assert_eq!(route.original_line, OriginalLine::Always);
+        assert!(toml::from_str::<RouteConfig>(r#"original_line = "bogus""#).is_err());
+        assert!(toml::from_str::<RouteConfig>(r#"original_line = "never""#).is_err());
 
         assert!(toml::from_str::<RouteConfig>(r#"normalizer = "unknown""#).is_err());
         assert!(toml::from_str::<RouteConfig>(r#"json_profile = "unknown""#).is_err());

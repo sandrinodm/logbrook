@@ -85,6 +85,19 @@ pub enum ApplicationAttributes {
     TopLevel,
 }
 
+/// When a Docker event keeps the original log line in `attributes.docker.log`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginalLine {
+    /// Keep the line unless parsing it lost nothing. A line that was parsed into the message and
+    /// the application fields without loss is left out and marked with
+    /// `attributes.logbrook.original_line = "omitted"`.
+    #[default]
+    OnParseFailure,
+    /// Keep the line whenever parsing changed the message.
+    Always,
+}
+
 /// Settings that shape normalized events for one route.
 #[derive(Clone, Debug)]
 pub struct NormalizationOptions {
@@ -95,6 +108,8 @@ pub struct NormalizationOptions {
     /// Whether the application's fields stay under `attributes.application` or move to the top
     /// level of `attributes`.
     pub application_attributes: ApplicationAttributes,
+    /// Whether the Docker adapter keeps the original log line after parsing it.
+    pub original_line: OriginalLine,
     /// Receipt time in milliseconds, used in place of a zero event time.
     pub received_at: i64,
     /// Whether an event whose time is zero takes `received_at`.
@@ -132,6 +147,7 @@ impl Default for NormalizationOptions {
             profile: NormalizationProfile::Generic,
             json_profile: JsonProfile::JsonAuto,
             application_attributes: ApplicationAttributes::Nested,
+            original_line: OriginalLine::OnParseFailure,
             received_at: 0,
             zero_time_to_receipt: true,
             service: None,
@@ -918,6 +934,7 @@ mod tests {
             json_profile: JsonProfile::Pino,
             service: Some("configured".into()),
             host: Some("machine".into()),
+            original_line: OriginalLine::Always,
             ..NormalizationOptions::default()
         };
         let event = normalize_envelope(&input, &options).unwrap().remove(0);
@@ -1520,5 +1537,215 @@ mod tests {
             "top_level"
         );
         assert!(event.attributes.get("logbrook").is_none());
+    }
+
+    fn docker_options(original_line: OriginalLine) -> NormalizationOptions {
+        NormalizationOptions {
+            profile: NormalizationProfile::Docker,
+            json_profile: JsonProfile::JsonAuto,
+            original_line,
+            ..NormalizationOptions::default()
+        }
+    }
+
+    fn docker_event(record: Value, options: &NormalizationOptions) -> NormalizedEvent {
+        normalize_envelope(&envelope(record), options)
+            .unwrap()
+            .remove(0)
+    }
+
+    #[test]
+    fn original_line_defaults_to_on_parse_failure() {
+        assert_eq!(
+            NormalizationOptions::default().original_line,
+            OriginalLine::OnParseFailure
+        );
+    }
+
+    #[test]
+    fn losslessly_parsed_line_is_omitted_and_marked_by_default() {
+        let line = r#"{"msg":"started","level":"info","runId":"r1","latency":0.25,"id":18446744073709551615}"#;
+        let event = docker_event(docker(line), &docker_options(OriginalLine::OnParseFailure));
+
+        assert_eq!(event.message, "started");
+        assert!(event.attributes["docker"].get("log").is_none());
+        assert_eq!(event.attributes["logbrook"]["parse_status"], "structured");
+        assert_eq!(event.attributes["logbrook"]["original_line"], "omitted");
+        assert_eq!(event.attributes["application"]["runId"], "r1");
+        assert_eq!(event.attributes["docker"]["container_id"], "abc");
+    }
+
+    #[test]
+    fn always_keeps_the_line_whenever_parsing_changed_the_message() {
+        let line = r#"{"msg":"started","runId":"r1"}"#;
+        let event = docker_event(docker(line), &docker_options(OriginalLine::Always));
+
+        assert_eq!(event.message, "started");
+        assert_eq!(event.attributes["docker"]["log"], line);
+        assert_eq!(event.attributes["logbrook"]["parse_status"], "structured");
+        assert!(event.attributes["logbrook"].get("original_line").is_none());
+    }
+
+    #[test]
+    fn omitted_line_keeps_the_application_time_status_beside_the_marker() {
+        let options = NormalizationOptions {
+            application_time_field: Some("at".into()),
+            application_time_format: Some("unix_seconds".into()),
+            ..docker_options(OriginalLine::OnParseFailure)
+        };
+        let event = docker_event(docker(r#"{"msg":"x","at":1700000000}"#), &options);
+
+        assert_eq!(
+            event.attributes["logbrook"],
+            json!({
+                "parse_status": "structured",
+                "original_line": "omitted",
+                "application_time_status": "applied",
+            })
+        );
+    }
+
+    #[test]
+    fn lines_that_are_not_parsed_as_structured_keep_the_line_in_both_modes() {
+        let mut fragment = docker(r#"{"msg":"partial"#);
+        let Value::Map(ref mut fields) = fragment else {
+            panic!("map")
+        };
+        fields.extend(
+            [
+                ("partial_id", Value::string("id")),
+                ("partial_ordinal", Value::string("2")),
+                ("partial_last", Value::string("false")),
+            ]
+            .into_iter()
+            .map(|(key, value)| (Value::string(key), value)),
+        );
+
+        let cases = [
+            ("text", docker("plain text\nwith a stack trace"), "text"),
+            ("not an object", docker("[1,2]"), "text"),
+            ("broken", docker(r#"{"msg":"cut"#), "text"),
+            (
+                "no message",
+                docker(r#"{"runId":"r1","level":30}"#),
+                "json_without_message",
+            ),
+            ("fragment", fragment, "fragment"),
+        ];
+        for (name, record, status) in cases {
+            let line = unique_field(&record, "log").and_then(value_text).unwrap();
+            for mode in [OriginalLine::OnParseFailure, OriginalLine::Always] {
+                let event = docker_event(record.clone(), &docker_options(mode));
+
+                assert_eq!(event.attributes["logbrook"]["parse_status"], status);
+                assert!(event.attributes["logbrook"].get("original_line").is_none());
+
+                // A line that the message already holds is not stored a second time.
+                let stored_apart = event.message != line;
+                assert_eq!(
+                    event.attributes["docker"].get("log").is_some(),
+                    stored_apart,
+                    "{name} {mode:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn line_over_the_depth_limit_keeps_the_message_as_the_line_in_both_modes() {
+        let line = r#"{"msg":"ok","nested":{"deeper":{}}}"#;
+        for mode in [OriginalLine::OnParseFailure, OriginalLine::Always] {
+            let options = NormalizationOptions {
+                max_json_depth: 1,
+                ..docker_options(mode)
+            };
+            let event = docker_event(docker(line), &options);
+
+            assert_eq!(event.message, line);
+            assert_eq!(
+                event.attributes["logbrook"]["parse_status"],
+                "json_depth_limit"
+            );
+            assert!(event.attributes["logbrook"].get("original_line").is_none());
+        }
+    }
+
+    #[test]
+    fn lossy_lines_keep_the_original_line_in_both_modes() {
+        for line in [
+            r#"{"msg":"x","id":18446744073709551616}"#,
+            r#"{"msg":"x","id":-9223372036854775809}"#,
+            r#"{"msg":"x","amount":9007199254740993.0}"#,
+            r#"{"msg":"x","amount":0.1000000000000000055511151231257827}"#,
+            r#"{"msg":"x","runId":"first","runId":"last"}"#,
+            r#"{"msg":"x","nested":{"a":1,"a":2}}"#,
+        ] {
+            for mode in [OriginalLine::OnParseFailure, OriginalLine::Always] {
+                let event = docker_event(docker(line), &docker_options(mode));
+
+                assert_eq!(event.message, "x", "{line}");
+                assert_eq!(event.attributes["logbrook"]["parse_status"], "structured");
+                assert_eq!(event.attributes["docker"]["log"], line, "{line} {mode:?}");
+                assert!(event.attributes["logbrook"].get("original_line").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn typed_record_keeps_the_line_in_both_modes() {
+        let line = r#"{"msg":"x","runId":"r1"}"#;
+        for mode in [OriginalLine::OnParseFailure, OriginalLine::Always] {
+            // A binary field makes the record typed.
+            let mut record = docker(line);
+            let Value::Map(ref mut fields) = record else {
+                panic!("map")
+            };
+            fields.push((Value::string("blob"), Value::Binary(vec![0, 255])));
+
+            let event = docker_event(record, &docker_options(mode));
+
+            assert!(event.attributes["forward"].get("record_encoding").is_some());
+            assert_eq!(event.attributes["docker"]["log"], line);
+            assert!(event.attributes["logbrook"].get("original_line").is_none());
+        }
+    }
+
+    #[test]
+    fn generic_route_is_not_affected_by_original_line() {
+        let record = fields(&[
+            ("message", Value::string("hello")),
+            ("log", Value::string(r#"{"msg":"inner"}"#)),
+        ]);
+        let options = NormalizationOptions {
+            original_line: OriginalLine::OnParseFailure,
+            ..NormalizationOptions::default()
+        };
+        let event = docker_event(record.clone(), &options);
+        let always = NormalizationOptions {
+            original_line: OriginalLine::Always,
+            ..options
+        };
+
+        assert_eq!(event.attributes, docker_event(record, &always).attributes);
+        assert!(event.attributes.get("docker").is_none());
+    }
+
+    #[test]
+    fn omitted_line_marker_survives_top_level_lifting() {
+        let mut options = top_level(NormalizationProfile::Docker, JsonProfile::JsonAuto);
+        options.original_line = OriginalLine::OnParseFailure;
+        let event = docker_event(
+            docker(r#"{"msg":"x","runId":"r1","docker":"mine"}"#),
+            &options,
+        );
+
+        assert_eq!(event.attributes["runId"], "r1");
+        assert!(event.attributes["docker"].get("log").is_none());
+        assert_eq!(event.attributes["logbrook"]["original_line"], "omitted");
+        assert_eq!(event.attributes["logbrook"]["parse_status"], "structured");
+        assert_eq!(
+            event.attributes["logbrook"]["conflicting_fields"],
+            json!({"docker": "mine"})
+        );
     }
 }

@@ -302,6 +302,10 @@ enabled = false
 # store application fields at the top level so attribute filters can match
 # them. See docs/FORWARD.md.
 # application_attributes = "top_level"
+# Optional: by default a JSON log line that parsed without loss is not stored a
+# second time in attributes.docker.log. Uncomment to always keep the line. See
+# docs/FORWARD.md.
+# original_line = "always"
 # service_from = "tag_suffix"
 # host = "application-host"
 # compose_service_label = "com.docker.compose.service"
