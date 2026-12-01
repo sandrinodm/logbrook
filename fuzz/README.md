@@ -8,10 +8,10 @@ and the fuzzing dependencies never reach the server executable.
 | Target | Input and what it checks |
 | --- | --- |
 | `framing` | Arbitrary wire bytes; framing the whole buffer and framing it in fragments agree, and the capacity used stays within the preflight estimate |
-| `envelope` | Whole envelopes, including gzip; each accepted record decodes from its preserved bytes and normalizes the same way every time, and the `top_level` result matches the `nested` one |
+| `envelope` | Whole envelopes, including gzip; each accepted record decodes from its preserved bytes and normalizes the same way every time, the `top_level` result matches the `nested` one, and the default `original_line` result matches the `always` one apart from omitted lines |
 | `packed_payload` | Raw packed entries or gzip members inside valid bin32 or str32 envelopes; payload framing, corruption and expansion limits |
 | `options_timestamps` | Arbitrary MessagePack bytes in the options and timestamp positions of an otherwise valid envelope |
-| `docker_normalize` | Whole envelopes normalized with the text, Pino and `json_auto` profiles; output is deterministic, bytes are preserved and messages stay within their limit. Every run also normalizes with `application_attributes = "top_level"` and compares that result with the `nested` one |
+| `docker_normalize` | Whole envelopes normalized with the text, Pino and `json_auto` profiles; output is deterministic, bytes are preserved and messages stay within their limit. Every run also normalizes with `application_attributes = "top_level"` and compares that result with the `nested` one. It also normalizes with `original_line = "always"` and checks that the results differ only where the default omitted a line, and that an omitted line parses to the stored `application` object with every key kept |
 
 Install the pinned tools and run from the repository root:
 
@@ -48,7 +48,8 @@ protocol control keys, gzip headers, Docker fields and structured-log content.
 `seed_corpus.py` also writes two hand-built envelopes for the `top_level`
 lifting path, each with a reserved key. `lift_docker_json.msgpack` lifts on
 Docker routes with a JSON profile, and `lift_generic_reserved.msgpack` lifts on
-generic routes.
+generic routes. `lossy_docker_json.msgpack` holds a Docker JSON line with a
+repeated key and an integer past `u64`, which the default `original_line` keeps.
 
 Git ignores new corpus files until someone reviews and minimizes them. The
 checked-in `.msgpack` and `.bin` seeds stay versioned. Never add production logs,

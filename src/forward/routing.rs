@@ -122,6 +122,7 @@ fn normalization_options(
         profile: route.normalizer,
         json_profile: route.json_profile,
         application_attributes: route.application_attributes,
+        original_line: route.original_line,
         received_at,
         zero_time_to_receipt: config.zero_time_to_receipt,
         service,

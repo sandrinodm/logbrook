@@ -6,7 +6,7 @@ use logbrook::{
         Receiver,
         config::{
             ApplicationAttributes, ForwardConfig, JsonProfile, ListenerConfig,
-            NormalizationProfile, PrincipalConfig, RouteConfig,
+            NormalizationProfile, OriginalLine, PrincipalConfig, RouteConfig,
         },
         decode::{decode_value, encode_value},
         protocol::{CodecLimits, Value},
@@ -883,4 +883,117 @@ async fn nested_routes_do_not_match_application_fields_as_attributes() {
     for (docker, promoted) in [(false, false), (false, true), (true, false), (true, true)] {
         top_level_filter_case(docker, promoted, ApplicationAttributes::Nested).await;
     }
+}
+
+/// Sends three Docker log lines through a JSON route with the given `mode`, and returns the
+/// stored `attributes` of each, keyed by the line's message.
+async fn stored_docker_attributes(
+    mode: Option<OriginalLine>,
+) -> std::collections::HashMap<String, serde_json::Value> {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    config.forward.routes.push(RouteConfig {
+        listener: "local".into(),
+        tag_prefix: "docker.".into(),
+        index: "default".into(),
+        normalizer: NormalizationProfile::Docker,
+        json_profile: JsonProfile::JsonAuto,
+        original_line: mode.unwrap_or_default(),
+        ..Default::default()
+    });
+    config.validate().unwrap();
+    let registry = IndexRegistry::open(config.clone()).await.unwrap();
+    let receiver = Receiver::bind(config.forward, registry.clone())
+        .await
+        .unwrap();
+    let address = receiver.local_addresses().unwrap()[0];
+    let (stop, stopped) = watch::channel(false);
+    let server = tokio::spawn(receiver.serve(stopped));
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+
+    let lines = [
+        r#"{"msg":"structured","level":"info","runId":"r1"}"#,
+        r#"{"msg":"lossy","id":18446744073709551616}"#,
+        "plain text line",
+    ];
+    for (index, line) in lines.into_iter().enumerate() {
+        let record = Value::Map(vec![
+            (Value::string("container_id"), Value::string("abc")),
+            (Value::string("container_name"), Value::string("/worker")),
+            (Value::string("source"), Value::string("stdout")),
+            (Value::string("log"), Value::string(line)),
+        ]);
+        let wire = encode_value(&Value::Array(vec![
+            Value::string("docker.worker"),
+            Value::Integer(0),
+            record,
+            Value::Map(vec![(
+                Value::string("chunk"),
+                Value::string(format!("chunk-line-{index}")),
+            )]),
+        ]));
+        stream.write_all(&wire).await.unwrap();
+        ack(&mut stream).await;
+    }
+
+    let storage = &registry.get("default").unwrap().storage;
+    let events = storage.search(all()).await.unwrap().events;
+    assert_eq!(events.len(), 3);
+    let stored = events
+        .into_iter()
+        .map(|event| (event.message, event.attributes))
+        .collect();
+
+    registry.stop_admission();
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    registry.shutdown().await.unwrap();
+
+    stored
+}
+
+#[tokio::test]
+async fn docker_route_omits_a_losslessly_parsed_line_by_default() {
+    let stored = stored_docker_attributes(None).await;
+
+    let structured = &stored["structured"];
+    assert!(structured["docker"].get("log").is_none());
+    assert_eq!(structured["logbrook"]["parse_status"], "structured");
+    assert_eq!(structured["logbrook"]["original_line"], "omitted");
+    assert_eq!(structured["application"]["runId"], "r1");
+
+    // A number that parsing would change, and a line that isn't JSON, keep the line.
+    let lossy = &stored["lossy"];
+    assert_eq!(
+        lossy["docker"]["log"],
+        r#"{"msg":"lossy","id":18446744073709551616}"#
+    );
+    assert!(lossy["logbrook"].get("original_line").is_none());
+
+    let text = &stored["plain text line"];
+    assert_eq!(text["logbrook"]["parse_status"], "text");
+    assert!(text["docker"].get("log").is_none());
+    assert!(text["logbrook"].get("original_line").is_none());
+}
+
+#[tokio::test]
+async fn docker_route_with_always_keeps_the_original_line() {
+    let stored = stored_docker_attributes(Some(OriginalLine::Always)).await;
+
+    let structured = &stored["structured"];
+    assert_eq!(
+        structured["docker"]["log"],
+        r#"{"msg":"structured","level":"info","runId":"r1"}"#
+    );
+    assert_eq!(structured["logbrook"]["parse_status"], "structured");
+    assert!(structured["logbrook"].get("original_line").is_none());
+
+    assert_eq!(
+        stored["lossy"]["docker"]["log"],
+        r#"{"msg":"lossy","id":18446744073709551616}"#
+    );
 }

@@ -1,8 +1,9 @@
 //! Docker is a route-selected adapter; arbitrary Forward records are never auto-detected.
 use super::{
+    lossless::is_lossless,
     normalize::{
-        JsonProfile, NormalizationOptions, apply_application_time, natural_projection,
-        typed_projection, unique_field, value_text,
+        JsonProfile, NormalizationOptions, OriginalLine, apply_application_time,
+        natural_projection, typed_projection, unique_field, value_text,
     },
     protocol::{ForwardEvent, ProtocolError, Value},
 };
@@ -83,9 +84,14 @@ pub(crate) fn normalize_docker(
         apply_json_line(&original_log, options, output, &mut docker);
     }
 
-    // Keep the original line whenever parsing changed what is displayed.
+    // Keep the original line whenever parsing changed what is displayed, unless the route lets
+    // a lossless parse stand in for it.
     if output.message != original_log {
-        docker["log"] = Json::String(original_log);
+        if line_can_be_omitted(&original_log, options, output) {
+            output.attributes["logbrook"]["original_line"] = json!("omitted");
+        } else {
+            docker["log"] = Json::String(original_log);
+        }
     }
 
     let name = container_name.trim_start_matches('/');
@@ -103,6 +109,29 @@ pub(crate) fn normalize_docker(
 
     output.attributes["docker"] = docker;
     Ok(())
+}
+
+/// Whether the original log line can be left out of the event: the route allows it, the line was
+/// parsed as a JSON object with a message, and the parsed fields still say everything the line did.
+///
+/// A typed record keeps its line, because its parsed fields are stored apart from the
+/// `application` attributes that the other events use.
+fn line_can_be_omitted(
+    line: &str,
+    options: &NormalizationOptions,
+    output: &NormalizedEvent,
+) -> bool {
+    if options.original_line != OriginalLine::OnParseFailure {
+        return false;
+    }
+
+    let was_structured = output.attributes["logbrook"]["parse_status"] == "structured";
+    let is_typed = output.attributes["forward"]
+        .get("record_encoding")
+        .is_some();
+
+    // The scan runs last because it reads the whole line again.
+    was_structured && !is_typed && is_lossless(line)
 }
 
 /// The text of a record field, or an empty string when the field is missing or not a string.

@@ -122,6 +122,8 @@ For a container volume, stop the service and copy the whole volume to a separate
 
 Startup checks schema versions and runs migrations in a transaction. Indexes without promoted string attributes stay on schema version 3; turning them on upgrades that index to version 4. Older archive metadata is migrated before the server starts serving. Startup rejects schema versions newer than the binary supports, and a binary that only knows version 3 refuses a version 4 index. There are no downgrade migrations: upgrade a copy first, and to roll back, restore the pre-upgrade backup together with the previous binary.
 
+After version 0.4.0, Forward Docker routes leave `attributes.docker.log` out of events whose JSON log line was parsed without loss, which can make the events of JSON-logging containers about a third smaller. The event gets `attributes.logbrook.original_line = "omitted"` instead. Version 0.4.0 and earlier stored the line whenever parsing changed the message. To keep that behavior, set `original_line = "always"` on the route. Events stored before the upgrade are not rewritten. See [Original line](FORWARD.md#original-line).
+
 ## Promoted string attributes
 
 For top-level string attributes you filter on often, configure a small set of physical columns:

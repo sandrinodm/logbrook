@@ -3,6 +3,7 @@ pub mod codec;
 pub mod config;
 pub mod decode;
 pub mod docker;
+pub mod lossless;
 pub mod metrics;
 pub mod normalize;
 pub mod protocol;
