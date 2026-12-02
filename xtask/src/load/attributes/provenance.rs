@@ -130,5 +130,5 @@ pub(super) async fn record_host_facts(report: &mut Value) {
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
     );
     report["provenance"]["duckdb_driver_lock_version"] =
-        json!("1.20000.1 (bundled engine version must be verified with the release build)");
+        json!("1.20001.0 (bundled engine version must be verified with the release build)");
 }

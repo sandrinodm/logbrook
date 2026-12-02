@@ -1,16 +1,16 @@
 [
   {
     "name": "libduckdb-sys",
-    "version": "1.20000.1",
+    "version": "1.20001.0",
     "repository": "https://github.com/duckdb/duckdb",
-    "revision": "d54cbbe3df17e8e5ce68312f483b4155836112aa",
+    "revision": "8d78114e90a53823803660bf821f6073ac87da8c",
     "output": "licenses/duckdb.txt"
   },
   {
     "name": "duckdb",
-    "version": "1.20000.1",
+    "version": "1.20001.0",
     "repository": "https://github.com/duckdb/duckdb-rs",
-    "revision": "db918f65ca165828dc0277c5b02c10f8fd1c4b82",
+    "revision": "e3b2d244c90e9074db5e4af635bad58ab469b672",
     "output": "licenses/duckdb-rs.txt"
   }
 ]
