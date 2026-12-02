@@ -187,9 +187,20 @@ impl Writer {
         {
             let _ = conn.execute_batch("ROLLBACK");
 
-            if conn
-                .query_row(NEXT_ID_SQL, [], |r| r.get::<_, i64>(0))
-                .is_err()
+            // A commit that DuckDB fails internally, for example out of memory while
+            // maintenance holds the shared budget, can leave the group's keys in the
+            // primary-key index without their rows, and that survives checkpoints.
+            // Reusing those IDs would then fail every later append, so the IDs this
+            // group tried to use are retired for good.
+            let retired = retire_ids(conn, events);
+            if let Err(error) = &retired {
+                tracing::warn!(%error, events, "Failed append could not retire its IDs");
+            }
+
+            if retired.is_err()
+                && conn
+                    .query_row(NEXT_ID_SQL, [], |r| r.get::<_, i64>(0))
+                    .is_err()
             {
                 result = Err(Error::new(
                     ErrorKind::Integrity,
@@ -393,6 +404,19 @@ fn reject_expired(requests: Vec<AppendRequest>, cutoff: &Result<i64>) -> Vec<App
             }
         })
         .collect()
+}
+
+/// Moves the sequence past the `events` IDs a failed append transaction tried to use, in a
+/// transaction of its own. IDs may have gaps; queries and archives never assume otherwise.
+fn retire_ids(conn: &Connection, events: usize) -> Result<()> {
+    let count = i64::try_from(events)
+        .map_err(|_| Error::new(ErrorKind::Integrity, "event sequence exhausted"))?;
+    conn.execute(
+        "UPDATE ingest_state SET next_id=next_id+? WHERE singleton=1",
+        params![count],
+    )
+    .map_err(db_error)?;
+    Ok(())
 }
 
 fn group_totals(requests: &[AppendRequest]) -> (usize, usize) {

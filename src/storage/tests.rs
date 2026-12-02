@@ -2670,7 +2670,8 @@ async fn actual_group_transaction_failure_rolls_back_all_included_requests() {
         })))
         .await
         .unwrap();
-    assert_eq!(verification.await.unwrap(), (1, 1));
+    // Both requests shared the failed transaction, so its three IDs are retired.
+    assert_eq!(verification.await.unwrap(), (1, 4));
 
     let page = db
         .search(Query {
@@ -2684,6 +2685,119 @@ async fn actual_group_transaction_failure_rolls_back_all_included_requests() {
     assert_eq!(page.events.len(), 1);
     assert_eq!(page.events[0].source, "existing");
     assert_eq!(db.committed_events(), 1);
+    assert!(db.is_ready());
+    db.shutdown().await.unwrap();
+}
+
+/// Sends a closure to the writer thread and waits until it has run.
+async fn on_writer<T: Send + 'static>(
+    storage: &Storage,
+    task: impl FnOnce(&mut Connection) -> T + Send + 'static,
+) -> T {
+    let (done, result) = oneshot::channel();
+    storage
+        .inner
+        .writer
+        .send(Write::Test(Box::new(move |conn, _| {
+            let _ = done.send(task(conn));
+        })))
+        .await
+        .unwrap();
+    result.await.unwrap()
+}
+
+/// DuckDB 2.0.0 left a failed commit's keys in the primary-key index without their rows when
+/// the commit ran out of memory, and the entries survived checkpoints (duckdb/duckdb#27755,
+/// fixed in 2.0.1). Here another connection of the same database holds most of the memory
+/// budget while appends commit, until one commit fails. The IDs that commit tried to use must
+/// never be handed out again, so an engine that leaves such keys cannot block the index.
+#[tokio::test]
+async fn commit_out_of_memory_retires_ids_so_phantom_keys_cannot_wedge_appends() {
+    const BATCH: usize = 20_000;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Storage::open(StorageConfig {
+        data_dir: dir.path().to_owned(),
+        ..StorageConfig::default()
+    })
+    .unwrap();
+
+    let (hog, settings) = on_writer(&db, |conn| {
+        let settings: (String, String) = conn
+            .query_row(
+                "SELECT current_setting('memory_limit'),current_setting('temp_directory')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO events(id,source,event_time,received_at,level,message,attributes) \
+             SELECT i,'base',10,10,30,repeat('x',200),'{}' FROM range(1,500001) t(i); \
+             UPDATE ingest_state SET next_id=500001; CHECKPOINT; \
+             SET temp_directory=''; SET memory_limit='96MB'",
+        )
+        .unwrap();
+        (conn.try_clone().unwrap(), settings)
+    })
+    .await;
+    let hog = std::sync::Arc::new(std::sync::Mutex::new(hog));
+
+    let batch: Vec<_> = (0..BATCH)
+        .map(|i| NormalizedEvent {
+            message: format!("{i:0>64}").repeat(4),
+            ..event()
+        })
+        .collect();
+    let mut failed = None;
+    for megabytes in (10..96).step_by(3) {
+        let held = std::sync::Arc::clone(&hog);
+        let _ = tokio::task::spawn_blocking(move || {
+            held.lock().unwrap().execute_batch(&format!(
+                "BEGIN; CREATE TEMP TABLE hog AS SELECT repeat('z',1000) s FROM range({})",
+                megabytes * 1000
+            ))
+        })
+        .await
+        .unwrap();
+        let next: i64 = on_writer(&db, |conn| {
+            conn.query_row("SELECT next_id FROM ingest_state", [], |r| r.get(0))
+                .unwrap()
+        })
+        .await;
+        let result = db.append("doomed".into(), batch.clone()).await;
+        let held = std::sync::Arc::clone(&hog);
+        tokio::task::spawn_blocking(move || {
+            let _ = held.lock().unwrap().execute_batch("ROLLBACK");
+        })
+        .await
+        .unwrap();
+        if result.is_err() {
+            failed = Some(next);
+            break;
+        }
+    }
+
+    let start = failed.expect("no append commit ran out of memory");
+    let (memory, temp) = settings;
+    let (rows, next) = on_writer(&db, move |conn| {
+        conn.execute_batch(&format!(
+            "SET memory_limit='{memory}'; SET temp_directory='{}'",
+            temp.replace('\'', "''")
+        ))
+        .unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT count(*) FROM events WHERE id >= ?", [start], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let next: i64 = conn
+            .query_row("SELECT next_id FROM ingest_state", [], |r| r.get(0))
+            .unwrap();
+        (rows, next)
+    })
+    .await;
+    assert_eq!(rows, 0);
+    db.append("live".into(), vec![event()]).await.unwrap();
+    assert_eq!(next, start + i64::try_from(BATCH).unwrap());
     assert!(db.is_ready());
     db.shutdown().await.unwrap();
 }
