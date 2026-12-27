@@ -13,7 +13,7 @@ import { rememberExplorerView } from '@/lib/views';
  *
  * The `/_app` layout completes the URL (default index, frozen "now") by redirect, so every explorer
  * URL names one definite query. `loaderDeps` is the query-relevant part of the search only; the
- * open event, pinned columns and display settings never reload data. The loader starts the four
+ * open event, pinned columns and display settings never reload data. The loader starts the three
  * requests and does not wait for them, so they run while the component chunk downloads. Leaving the
  * explorer remembers its range and display settings (`rememberExplorerView`) for the way back.
  */

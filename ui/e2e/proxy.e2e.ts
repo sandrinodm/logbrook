@@ -14,7 +14,12 @@ import {
   listIndexes,
 } from '../src/server/credentials.server.ts';
 import { startBff } from './support/bff-server.ts';
-import { FIXTURE_EVENT_COUNT, FIXTURE_INDEX, ingestFixtures } from './support/fixtures.ts';
+import {
+  ERROR_EVERY,
+  FIXTURE_EVENT_COUNT,
+  FIXTURE_INDEX,
+  ingestFixtures,
+} from './support/fixtures.ts';
 import { rejection, teardown } from './support/helpers.ts';
 import { TOKENS, startLogbrook } from './support/logbrook-server.ts';
 
@@ -193,16 +198,20 @@ describe('proxy', () => {
   test('serves facets and a histogram whose buckets sum to the event count', async () => {
     const facets = await proxyGet(`indexes/${FIXTURE_INDEX}/logs/facets?${rangeQuery()}`);
     const histogram = await proxyGet(
-      `indexes/${FIXTURE_INDEX}/logs/histogram?${rangeQuery('&interval_ms=60000')}`,
+      `indexes/${FIXTURE_INDEX}/logs/histogram?${rangeQuery('&interval_ms=60000&include_errors=true')}`,
     );
 
     const facetBody = (await facets.json()) as {
       services: Array<{ value: string; count: number }>;
     };
-    const histogramBody = (await histogram.json()) as { buckets: Array<{ count: number }> };
+    const histogramBody = (await histogram.json()) as {
+      buckets: Array<{ count: number; error_count: number }>;
+    };
     expect(facetBody.services.map((s) => s.value).sort()).toEqual(['billing', 'checkout']);
     const total = histogramBody.buckets.reduce((sum, bucket) => sum + bucket.count, 0);
     expect(total).toBe(FIXTURE_EVENT_COUNT);
+    const errors = histogramBody.buckets.reduce((sum, bucket) => sum + bucket.error_count, 0);
+    expect(errors).toBe(FIXTURE_EVENT_COUNT / ERROR_EVERY);
   });
 
   test('passes error statuses and bodies through: 400, 403, 404', async () => {

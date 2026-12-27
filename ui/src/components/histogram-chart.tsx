@@ -41,12 +41,7 @@ type HistogramChartProps = {
    * Zero-filled buckets of all matching events, one per interval slot. `undefined` while the first
    * response is on its way.
    */
-  readonly buckets: ReadonlyArray<HistogramBucket> | undefined;
-
-  /**
-   * Zero-filled buckets of events at level 50 and above, drawn over the total.
-   */
-  readonly errorBuckets: ReadonlyArray<HistogramBucket> | undefined;
+  readonly buckets: ReadonlyArray<Required<HistogramBucket>> | undefined;
 
   /**
    * Number of matching events: the sum of `buckets`.
@@ -127,7 +122,6 @@ export function HistogramChart(props: HistogramChartProps) {
     range,
     intervalMs,
     buckets,
-    errorBuckets,
     total,
     error,
     stale,
@@ -147,10 +141,8 @@ export function HistogramChart(props: HistogramChartProps) {
   const keySpan = keyed === null ? null : selectedBuckets(keyed);
   const shown = keyed === null ? hovered : keyed.cursor;
   const hoveredBucket = shown === null ? undefined : buckets?.[shown];
-  const hoveredErrors = shown === null ? 0 : (errorBuckets?.[shown]?.count ?? 0);
   const keyedDescription = describeKeyed(keyed, keySpan, {
     buckets,
-    errorBuckets,
     range,
     intervalMs,
     zone,
@@ -262,7 +254,6 @@ export function HistogramChart(props: HistogramChartProps) {
           {keySpan !== null && hasKeySelection(keyed) ? (
             <SelectionReadout
               buckets={buckets}
-              errorBuckets={errorBuckets}
               first={keySpan.first}
               last={keySpan.last}
               range={range}
@@ -272,15 +263,7 @@ export function HistogramChart(props: HistogramChartProps) {
           ) : hoveredBucket === undefined ? (
             <TotalReadout total={total} stale={stale} unavailable={unavailable} />
           ) : (
-            <span>
-              <span className="text-quiet">{formatDateTime(hoveredBucket.time, zone)}</span>{' '}
-              <span className="font-medium text-foreground">{hoveredBucket.count}</span>
-              {hoveredErrors > 0 ? (
-                <span className="ml-1.5 text-rose-500 dark:text-[#e05263]">
-                  {hoveredErrors} err
-                </span>
-              ) : null}
-            </span>
+            <BucketReadout bucket={hoveredBucket} zone={zone} />
           )}
         </div>
       </div>
@@ -330,7 +313,7 @@ export function HistogramChart(props: HistogramChartProps) {
                   x={slot * slotPx}
                   width={slotPx}
                   total={bucket.count}
-                  errors={errorBuckets?.[slot]?.count ?? 0}
+                  errors={bucket.error_count}
                   peak={peak}
                   active={hovered === slot}
                 />
@@ -395,20 +378,18 @@ function describeKeyed(
   span: { first: number; last: number } | null,
   chart: {
     buckets: ReadonlyArray<HistogramBucket> | undefined;
-    errorBuckets: ReadonlyArray<HistogramBucket> | undefined;
     range: TimeRange;
     intervalMs: number;
     zone: TimeZoneMode;
   },
 ): string {
-  const { buckets, errorBuckets, range, intervalMs, zone } = chart;
+  const { buckets, range, intervalMs, zone } = chart;
   if (keyed === null || span === null) {
     return 'Use the arrow keys to move between time buckets';
   }
 
   const times = bucketsToRange(span.first, span.last, { range, intervalMs });
-  const events = sumCounts(buckets, span.first, span.last);
-  const errors = sumCounts(errorBuckets, span.first, span.last);
+  const { events, errors } = sumCounts(buckets, span.first, span.last);
   const counts = `${events} events${errors > 0 ? `, ${errors} errors` : ''}`;
   if (!hasKeySelection(keyed)) {
     return `${formatDateTime(times.from, zone)}, ${counts}. Shift with the arrows selects, Enter zooms in`;
@@ -418,28 +399,47 @@ function describeKeyed(
 }
 
 /**
+ * Time and counts for the bucket under the pointer or keyboard cursor.
+ */
+function BucketReadout({
+  bucket,
+  zone,
+}: {
+  bucket: Required<HistogramBucket>;
+  zone: TimeZoneMode;
+}) {
+  return (
+    <span>
+      <span className="text-quiet">{formatDateTime(bucket.time, zone)}</span>{' '}
+      <span className="font-medium text-foreground">{bucket.count}</span>
+      {bucket.error_count > 0 ? (
+        <span className="ml-1.5 text-rose-500 dark:text-[#e05263]">{bucket.error_count} err</span>
+      ) : null}
+    </span>
+  );
+}
+
+/**
  * The chart header while the keyboard has a selection: its time span, the events and errors in it,
  * and what the keys do next.
  */
 function SelectionReadout(props: {
   buckets: ReadonlyArray<HistogramBucket> | undefined;
-  errorBuckets: ReadonlyArray<HistogramBucket> | undefined;
   first: number;
   last: number;
   range: TimeRange;
   intervalMs: number;
   zone: TimeZoneMode;
 }) {
-  const { buckets, errorBuckets, first, last, range, intervalMs, zone } = props;
+  const { buckets, first, last, range, intervalMs, zone } = props;
   const span = bucketsToRange(first, last, { range, intervalMs });
-  const count = sumCounts(buckets, first, last);
-  const errors = sumCounts(errorBuckets, first, last);
+  const { events, errors } = sumCounts(buckets, first, last);
   return (
     <span>
       <span className="text-quiet">
         selected {formatDateTime(span.from, zone)} to {formatDateTime(span.to, zone)}
       </span>{' '}
-      <span className="font-medium text-foreground">{count}</span> events
+      <span className="font-medium text-foreground">{events}</span> events
       {errors > 0 ? (
         <span className="ml-1.5 text-rose-500 dark:text-[#e05263]">{errors} err</span>
       ) : null}
@@ -455,8 +455,16 @@ function sumCounts(
   buckets: ReadonlyArray<HistogramBucket> | undefined,
   first: number,
   last: number,
-): number {
-  return (buckets ?? []).slice(first, last + 1).reduce((sum, bucket) => sum + bucket.count, 0);
+): { events: number; errors: number } {
+  let events = 0;
+  let errors = 0;
+  for (let slot = first; slot <= last; slot += 1) {
+    const bucket = buckets?.[slot];
+    events += bucket?.count ?? 0;
+    errors += bucket?.error_count ?? 0;
+  }
+
+  return { events, errors };
 }
 
 /**
