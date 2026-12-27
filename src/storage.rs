@@ -226,8 +226,9 @@ struct Inner {
     projection: Option<projection::ProjectionLayout>,
     writer: mpsc::Sender<Write>,
     maintenance: mpsc::Sender<Maintenance>,
-    readers: Vec<mpsc::Sender<Read>>,
-    interrupts: Vec<Arc<dyn Fn(u64) + Send + Sync>>,
+    reader_queue: mpsc::Sender<Read>,
+    reader_count: usize,
+    interrupts: Arc<[readers::ReaderInterrupt]>,
     query_progress: Vec<ProgressHandle>,
     maintenance_progress: ProgressHandle,
     next: AtomicU64,
@@ -528,7 +529,8 @@ impl Storage {
             archives: archives.clone(),
             max_result_bytes: config.max_query_bytes,
         };
-        let (readers, interrupts) = spawn_reader_side(
+        let reader_count = reader_connections.len();
+        let (reader_queue, interrupts) = spawn_reader_side(
             reader_connections,
             config.queue_capacity.max(1),
             &shared,
@@ -540,8 +542,9 @@ impl Storage {
                 projection,
                 writer: writer_tx,
                 maintenance,
-                readers,
-                interrupts,
+                reader_queue,
+                reader_count,
+                interrupts: interrupts.into(),
                 query_progress,
                 maintenance_progress,
                 next: AtomicU64::new(0),
@@ -657,7 +660,7 @@ impl Storage {
                 logbrook_storage_wal_bytes {wal}\n\
                 logbrook_storage_temp_bytes {temp_bytes}\n",
             self.inner.writer.max_capacity() - self.inner.writer.capacity(),
-            self.inner.readers[0].max_capacity() - self.inner.readers[0].capacity(),
+            self.inner.reader_queue.max_capacity() - self.inner.reader_queue.capacity(),
             m.busy_readers.load(Ordering::Relaxed),
             m.timeouts.load(Ordering::Relaxed),
             m.maintenance_failures.load(Ordering::Relaxed),
@@ -899,6 +902,14 @@ impl Storage {
         }
     }
 
+    /// Encodes the HTTP page once on the reader worker, within the query budget.
+    pub(crate) async fn search_json(&self, q: Query) -> Result<Vec<u8>> {
+        match self.query(q, Operation::SearchJson).await? {
+            Answer::SearchJson(bytes) => Ok(bytes),
+            _ => unreachable!("query answer matches its operation"),
+        }
+    }
+
     /// Counts the events matching `q`.
     ///
     /// # Errors
@@ -929,11 +940,30 @@ impl Storage {
     /// Fails for invalid queries or bucket intervals, unavailable storage, query
     /// deadlines, integrity failures, or results that exceed the configured byte budget.
     pub async fn histogram(&self, q: Query, interval_ms: i64) -> Result<Vec<HistogramBucket>> {
+        self.histogram_with_errors(q, interval_ms, false).await
+    }
+
+    /// Optionally counts errors alongside totals in the same filtered snapshot.
+    pub(crate) async fn histogram_with_errors(
+        &self,
+        q: Query,
+        interval_ms: i64,
+        include_errors: bool,
+    ) -> Result<Vec<HistogramBucket>> {
         if interval_ms <= 0 {
             return Err(Error::invalid("interval must be positive"));
         }
 
-        match self.query(q, Operation::Histogram(interval_ms)).await? {
+        match self
+            .query(
+                q,
+                Operation::Histogram {
+                    interval_ms,
+                    include_errors,
+                },
+            )
+            .await?
+        {
             Answer::Histogram(v) => Ok(v),
             _ => unreachable!("query answer matches its operation"),
         }
@@ -1046,7 +1076,7 @@ impl Storage {
         self.inner.maintenance_cancel.store(true, Ordering::Release);
         (self.inner.maintenance_interrupt)();
 
-        for interrupt in &self.inner.interrupts {
+        for interrupt in self.inner.interrupts.iter() {
             interrupt(u64::MAX);
         }
 
@@ -1056,7 +1086,7 @@ impl Storage {
         }
 
         // Reader stop replies are sent only after their last transaction has completed.
-        for interrupt in &self.inner.interrupts {
+        for interrupt in self.inner.interrupts.iter() {
             interrupt(u64::MAX);
         }
 
@@ -1097,9 +1127,11 @@ impl Storage {
     /// Stops every reader, waiting for each stop reply. Returns the last failure, if any.
     async fn stop_readers(&self) -> Option<Error> {
         let mut failure = None;
-        for reader in &self.inner.readers {
+        for _ in 0..self.inner.reader_count {
             let (tx, stopped) = oneshot::channel();
-            if reader
+            if self
+                .inner
+                .reader_queue
                 .send(Read {
                     id: 0,
                     query: None,

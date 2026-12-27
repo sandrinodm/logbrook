@@ -195,7 +195,11 @@ fn validate_with_policy(
 
         validate_metadata(&event.attributes, 0, limits)?;
 
-        if serialized_length(event)? > limits.max_event_bytes {
+        // HTTP limits the wire body and decoded allocations. Only Forward also
+        // limits the serialized size of a normalized event.
+        if limits.max_event_bytes != usize::MAX
+            && serialized_length(event)? > limits.max_event_bytes
+        {
             return Err(large("normalized event exceeds byte limit"));
         }
     }
@@ -292,6 +296,25 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn unlimited_normalized_size_still_checks_nested_metadata() {
+        let config = Config {
+            max_metadata_depth: 16,
+            ..Config::default()
+        };
+        let limits = NormalizedLimits::http(&config);
+        let mut row = event();
+        row.attributes = json!("\u{0}\n\"\\");
+        for _ in 0..limits.max_metadata_depth {
+            row.attributes = Value::Array(vec![row.attributes]);
+        }
+        validate_at(std::slice::from_ref(&row), &config, limits, 1000).unwrap();
+        row.attributes = Value::Array(vec![row.attributes]);
+        let error = validate_at(&[row], &config, limits, 1000).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::TooLarge);
+        assert_eq!(error.message, METADATA_DEPTH_LIMIT);
     }
 
     #[test]

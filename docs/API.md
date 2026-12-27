@@ -122,6 +122,7 @@ Search, count, facets and histogram require integer Unix millisecond `from` and 
 | `limit` | Search page size; default 100 (or configured maximum if lower), maximum 1,000 by default | Search only |
 | `cursor` | Opaque continuation from `next_cursor` | Search only |
 | `interval_ms` | Positive histogram bucket duration | Histogram only |
+| `include_errors` | Boolean, defaults to `false`. Include counts for matching events with `level >= 50` | Histogram only |
 
 Different filters combine with AND; only the `source` list means OR. A request can name at most 128 sources. Text filters must fit the configured field byte limit, and a cursor is at most 1,024 bytes including its index prefix. On the log GET routes, the path plus query string is limited to 32,768 bytes. In `message`, characters such as `%`, `_`, `*` and regex punctuation match literally.
 
@@ -210,6 +211,8 @@ curl --fail-with-body --silent --show-error --get \
 `/logs/count` returns `{"count":0}` when nothing matches. `/logs/facets` returns `services`, `loggers`, `hosts`, `levels` and `sources`. Each is an array of up to 100 non-null values sorted by descending count, such as `{"value":"checkout","count":2}`. Level values are strings, such as `"50"`. Events without an optional field are left out of that field's array. Filters apply before grouping, including a filter on the field being grouped.
 
 `/logs/histogram` returns `{"buckets":[{"time":...,"count":...}]}`. Each `time` is a bucket start in Unix milliseconds, counted from the exact `from` you requested, and buckets come in ascending order. Empty buckets are left out, so fill them with zeros when charting. The last bucket can be shorter than the interval. An empty histogram is `{"buckets":[]}`.
+
+With `include_errors=true`, each bucket includes `error_count`, even when it is zero. For example, `{"time":1000,"count":3,"error_count":1}` means one of the three matching events had `level >= 50`. Both counts use the same snapshot and respect all filters. If you request `min_level=60`, every matching event counts toward both totals.
 
 A request can cover at most 2,000 buckets, counting a partial last bucket: `ceil((to - from) / interval_ms) <= 2000`. Without `interval_ms`, the server uses 60,000 ms, or the smallest interval that fits 2,000 buckets if that is larger. For the demo, `/logs/histogram` with the same bounds and `interval_ms=10000` returns buckets that sum to two, and `/logs/facets` with the same bounds shows `checkout` with a count of two.
 

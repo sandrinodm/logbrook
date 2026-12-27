@@ -696,14 +696,14 @@ async fn search(
     Extension(app): Extension<App>,
     headers: HeaderMap,
     filters: Result<Params<SearchFilters>, QueryRejection>,
-) -> Result<Json<crate::model::SearchResult>, Error> {
+) -> Result<Response, Error> {
     let LogQuery { query, .. } = query(&app, &headers, query_params(filters)?.into())?;
     let page = app
         .storage
-        .search(query)
+        .search_json(query)
         .await
         .map_err(|e| query_error(&app, e))?;
-    Ok(Json(page))
+    Ok(([(header::CONTENT_TYPE, "application/json")], page).into_response())
 }
 
 async fn count(
@@ -740,10 +740,14 @@ async fn histogram(
     headers: HeaderMap,
     filters: Result<Params<HistogramFilters>, QueryRejection>,
 ) -> Result<Json<Value>, Error> {
-    let LogQuery { query, interval_ms } = query(&app, &headers, query_params(filters)?.into())?;
+    let LogQuery {
+        query,
+        interval_ms,
+        include_errors,
+    } = query(&app, &headers, query_params(filters)?.into())?;
     let buckets = app
         .storage
-        .histogram(query, interval_ms)
+        .histogram_with_errors(query, interval_ms, include_errors)
         .await
         .map_err(|e| query_error(&app, e))?;
 

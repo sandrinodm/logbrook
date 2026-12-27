@@ -24,6 +24,7 @@ const MAX_SOURCES_PER_QUERY: usize = 128;
 pub(super) struct LogQuery {
     pub(super) query: Query,
     pub(super) interval_ms: i64,
+    pub(super) include_errors: bool,
 }
 
 /// The query parameters every log endpoint understands, before endpoint-specific ones are added.
@@ -42,6 +43,7 @@ pub(super) struct Filters {
     limit: Option<usize>,
     cursor: Option<String>,
     interval_ms: Option<i64>,
+    include_errors: Option<bool>,
 }
 
 /// Declares a per-endpoint query-string struct with the shared filters plus the listed extra
@@ -85,7 +87,7 @@ macro_rules! endpoint_filters {
 
 endpoint_filters!(SearchFilters, limit: usize, cursor: String);
 endpoint_filters!(AggregateFilters);
-endpoint_filters!(HistogramFilters, interval_ms: i64);
+endpoint_filters!(HistogramFilters, interval_ms: i64, include_errors: bool);
 
 /// The query parameters a live tail accepts. Paging and histogram parameters do not apply.
 #[derive(Deserialize, Default)]
@@ -152,6 +154,7 @@ pub(super) fn query(app: &App, headers: &HeaderMap, filters: Filters) -> Result<
         ));
     }
 
+    let include_errors = filters.include_errors.unwrap_or(false);
     let mut query = common_query(app, headers, filters)?;
     query.from = from;
     query.to = to;
@@ -163,6 +166,7 @@ pub(super) fn query(app: &App, headers: &HeaderMap, filters: Filters) -> Result<
     Ok(LogQuery {
         query,
         interval_ms: interval,
+        include_errors,
     })
 }
 

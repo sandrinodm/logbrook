@@ -23,7 +23,7 @@ use duckdb::Transaction;
 use projection::ORIGINAL_COLUMNS;
 
 /// Message for a query whose response, after serialization, would exceed its byte budget.
-pub(super) const RESPONSE_BUDGET_MESSAGE: &str = "query response exceeds byte budget";
+const RESPONSE_BUDGET_MESSAGE: &str = "query response exceeds byte budget";
 
 /// Message for a tail checkpoint token that does not fit the byte budget.
 const TAIL_CHECKPOINT_BUDGET_MESSAGE: &str = "tail checkpoint exceeds output byte budget";
@@ -65,7 +65,7 @@ fn invalid_event_id() -> Error {
 }
 
 /// The error for a response that exceeds its byte budget.
-pub(super) fn response_too_large() -> Error {
+fn response_too_large() -> Error {
     Error::new(ErrorKind::TooLarge, RESPONSE_BUDGET_MESSAGE)
 }
 
@@ -328,6 +328,21 @@ fn push_column_filters(clause: &mut Clause, q: &Query) {
     }
 }
 
+/// Only string equality on a configured key can use a projection column.
+fn promoted_string<'a>(
+    layout: &projection::ProjectionLayout,
+    condition: &'a AttributeCondition,
+) -> Option<(usize, &'a str)> {
+    let AttributeValue::String(value) = condition.value() else {
+        return None;
+    };
+    let slot = layout
+        .keys()
+        .iter()
+        .position(|key| key == condition.key())?;
+    Some((slot, value))
+}
+
 /// Appends the string conditions on promoted keys as slot comparisons, and returns the remaining
 /// conditions in their original order.
 fn push_projected_attributes<'a>(
@@ -338,11 +353,11 @@ fn push_projected_attributes<'a>(
     conditions
         .iter()
         .filter(|condition| {
-            if let (Some(layout), AttributeValue::String(value)) = (layout, condition.value())
-                && let Some(slot) = layout.keys().iter().position(|key| key == condition.key())
+            if let Some((slot, value)) =
+                layout.and_then(|layout| promoted_string(layout, condition))
             {
                 clause.sql.push_str(&format!(" AND pa_{slot} = ?"));
-                clause.values.push(Value::Text(value.clone()));
+                clause.values.push(Value::Text(value.to_owned()));
                 return false;
             }
 
@@ -510,8 +525,8 @@ pub(super) fn archive_upper_bound(to: i64, last_event_time: i64) -> i64 {
     to.min(last_event_time.saturating_add(1))
 }
 
-/// Only search pages reuse metadata preparation; other operations keep their original
-/// preparation and layout-validation path.
+/// Only search pages reuse prepared statements. Every operation validates the
+/// projection layout against its own snapshot.
 #[derive(Clone, Copy)]
 enum MetadataPreparation {
     Search,
@@ -520,7 +535,7 @@ enum MetadataPreparation {
 
 impl MetadataPreparation {
     fn for_operation(operation: &Operation) -> Self {
-        if matches!(operation, Operation::Search) {
+        if matches!(operation, Operation::Search | Operation::SearchJson) {
             Self::Search
         } else {
             Self::Uncached
@@ -741,41 +756,36 @@ impl Dataset {
         };
 
         let mut archive_query = plan.query.clone();
-        if let (Operation::Search, Some(position)) = (op, plan.cursor) {
+        if let (Operation::Search | Operation::SearchJson, Some(position)) = (op, plan.cursor) {
             archive_query.to = archive_upper_bound(plan.query.to, position.last_event_time);
         }
 
-        let (selected, layout) = match snapshot.metadata {
-            MetadataPreparation::Search => {
-                // Archive selection and query projection share one validated mapping
-                // in this transaction. Later search requests still execute every check.
-                let layout = projection::ProjectionLayout::load_cached(&snapshot.tx)?;
-                let selected = selected_dataset_with_layout(
-                    &snapshot.tx,
-                    dir,
-                    &archive_query,
-                    after,
-                    Some(plan.cancellation),
-                    layout.as_ref(),
-                )?;
-                plan.check_live()?;
-                (selected, layout)
-            }
-            MetadataPreparation::Uncached => {
-                // Preserve the original non-search metadata reads and their ordering.
-                let selected = selected_dataset(
-                    &snapshot.tx,
-                    dir,
-                    &archive_query,
-                    after,
-                    Some(plan.cancellation),
-                )?;
-                plan.check_live()?;
-                let layout = projection::ProjectionLayout::load(&snapshot.tx)?;
-                (selected, layout)
-            }
+        // Archive selection and filtering must use the same validated mapping.
+        let layout = match snapshot.metadata {
+            MetadataPreparation::Search => projection::ProjectionLayout::load_cached(&snapshot.tx)?,
+            MetadataPreparation::Uncached => projection::ProjectionLayout::load(&snapshot.tx)?,
         };
-        let (data, filter, values) = if let Some(layout) = &layout {
+        let selected = selected_dataset_with_layout(
+            &snapshot.tx,
+            dir,
+            &archive_query,
+            after,
+            Some(plan.cancellation),
+            layout.as_ref(),
+        )?;
+        plan.check_live()?;
+        // Counts need separate covered and legacy branches only when a
+        // predicate reads a slot. Both paths use the same verified archives.
+        let split = layout.as_ref().filter(|layout| {
+            !matches!(op, Operation::Count)
+                || plan
+                    .query
+                    .attributes
+                    .conditions()
+                    .iter()
+                    .any(|condition| promoted_string(layout, condition).is_some())
+        });
+        let (data, filter, values) = if let Some(layout) = split {
             let (sql, values) = projected_dataset(&selected.sql, &plan.query, plan.high, layout);
             (sql, "true".to_owned(), values)
         } else {
@@ -806,8 +816,7 @@ pub(super) fn run_query(
     let deadline = cancellation.at;
     let mut budget = ResultBudget {
         remaining: max_bytes,
-        deadline: Some(deadline),
-        cancelled: Some(cancelled),
+        json: matches!(op, Operation::SearchJson).then(Vec::new),
     };
 
     if q.from >= q.to || q.limit == 0 || q.limit > crate::model::MAX_PAGE_SIZE {
@@ -829,11 +838,15 @@ pub(super) fn run_query(
 
     let mut dataset = Dataset::read(&snapshot, dir, &plan, &op)?;
     let answer = match op {
-        Operation::Search => answer_search(&snapshot.tx, &plan, &mut dataset, &mut budget)?,
+        Operation::Search | Operation::SearchJson => {
+            answer_search(&snapshot.tx, &plan, &mut dataset, &mut budget)?
+        }
         Operation::Tail(Some(after)) => answer_tail(&snapshot.tx, &plan, &mut dataset, after)?,
         Operation::Tail(None) => unreachable!("initial tail answered before archive selection"),
-        Operation::ProjectionStatus => projection_status(&snapshot.tx, &plan, &dataset)?,
-        Operation::Count => count_matches(&snapshot.tx, &dataset)?,
+        Operation::ProjectionStatus => {
+            projection_status(&snapshot.tx, &plan, &dataset, &mut budget)?
+        }
+        Operation::Count => count_matches(&snapshot.tx, &dataset, &mut budget)?,
         Operation::Facets => answer_facets(&snapshot.tx, &plan, &dataset, &mut budget)?,
         #[cfg(test)]
         Operation::ObserveNative(probe) => {
@@ -848,9 +861,17 @@ pub(super) fn run_query(
             answer?
         }
         Operation::Stop => unreachable!("stop is answered by the reader loop"),
-        Operation::Histogram(interval) => {
-            answer_histogram(&snapshot.tx, &plan, &dataset, interval, &mut budget)?
-        }
+        Operation::Histogram {
+            interval_ms,
+            include_errors,
+        } => answer_histogram(
+            &snapshot.tx,
+            &plan,
+            &dataset,
+            interval_ms,
+            include_errors,
+            &mut budget,
+        )?,
     };
 
     plan.check_live()?;
@@ -877,7 +898,7 @@ fn answer_search(
     tx: &Transaction<'_>,
     plan: &Plan<'_>,
     dataset: &mut Dataset,
-    budget: &mut ResultBudget<'_>,
+    budget: &mut ResultBudget,
 ) -> Result<Answer> {
     let Dataset {
         data,
@@ -900,28 +921,41 @@ fn answer_search(
     let mut rows = stmt
         .query_map(params_from_iter(values.iter()), map_event)
         .map_err(db_error)?;
-    let events = budget.collect(rows.by_ref().take(plan.query.limit))?;
+    // Count and (for HTTP) retain exactly the SearchResult JSON. When returning
+    // JSON, each parsed event can be released before reading the next one.
+    budget.framing(br#"{"events":["#)?;
+    let mut events = Vec::new();
+    let mut last = None;
+    for (index, row) in rows.by_ref().take(plan.query.limit).enumerate() {
+        plan.check_live()?;
+        let event = row.map_err(db_error)?;
+        budget.item(index, &event)?;
+        if index + 1 == plan.query.limit {
+            last = Some(SearchPosition {
+                high_water_id: plan.high,
+                last_event_time: event.event_time,
+                last_event_id: event
+                    .id
+                    .parse()
+                    .map_err(|error| invalid_event_id().with_source(error))?,
+            });
+        }
+        if budget.json.is_none() {
+            events.push(event);
+        }
+    }
+
     let more = rows.next().transpose().map_err(db_error)?.is_some();
-    let next_cursor = if more {
-        events
-            .last()
-            .map(|event| {
-                crate::query_cursor::encode_search(
-                    plan.original,
-                    SearchPosition {
-                        high_water_id: plan.high,
-                        last_event_time: event.event_time,
-                        last_event_id: event
-                            .id
-                            .parse()
-                            .map_err(|error| invalid_event_id().with_source(error))?,
-                    },
-                )
-            })
-            .transpose()?
-    } else {
-        None
-    };
+    let next_cursor = last
+        .filter(|_| more)
+        .map(|position| crate::query_cursor::encode_search(plan.original, position))
+        .transpose()?;
+    budget.framing(br#"],"next_cursor":"#)?;
+    budget.encode(&next_cursor)?;
+    budget.framing(b"}")?;
+    if let Some(json) = budget.json.take() {
+        return Ok(Answer::SearchJson(json));
+    }
 
     Ok(Answer::Search(SearchResult {
         events,
@@ -961,7 +995,7 @@ fn answer_tail(
     for row in rows {
         plan.check_live()?;
         let event = row.map_err(db_error)?;
-        let cost = tail_event_cost(plan, &tail_cursor, &event)?;
+        let cost = tail_event_cost(&tail_cursor, &event)?;
         if cost > remaining {
             if events.is_empty() {
                 return Err(Error::new(
@@ -999,11 +1033,10 @@ fn answer_tail(
 }
 
 /// The bytes one tail event costs in the response: its JSON, its checkpoint token and its framing.
-fn tail_event_cost(plan: &Plan<'_>, tail_cursor: &TailCursor, event: &Event) -> Result<usize> {
+fn tail_event_cost(tail_cursor: &TailCursor, event: &Event) -> Result<usize> {
     let mut counter = ResultBudget {
         remaining: usize::MAX,
-        deadline: Some(plan.cancellation.at),
-        cancelled: Some(plan.cancellation.cancelled),
+        json: None,
     };
     serde_json::to_writer(&mut counter, event).map_err(db_error)?;
 
@@ -1017,7 +1050,12 @@ fn tail_event_cost(plan: &Plan<'_>, tail_cursor: &TailCursor, event: &Event) -> 
 }
 
 /// Summarizes the rows the read can see, and how many of them the projection covers.
-fn projection_status(tx: &Transaction<'_>, plan: &Plan<'_>, dataset: &Dataset) -> Result<Answer> {
+fn projection_status(
+    tx: &Transaction<'_>,
+    plan: &Plan<'_>,
+    dataset: &Dataset,
+    budget: &mut ResultBudget,
+) -> Result<Answer> {
     let coverage = if dataset.layout.is_some() {
         "count(*) FILTER (WHERE pa_covered)"
     } else {
@@ -1058,7 +1096,7 @@ fn projection_status(tx: &Transaction<'_>, plan: &Plan<'_>, dataset: &Dataset) -
             |r| r.get(0),
         )
         .map_err(db_error)?;
-    Ok(Answer::ProjectionStatus(ProjectionStatus {
+    let status = ProjectionStatus {
         schema_version,
         promoted_string_keys: dataset
             .layout
@@ -1070,11 +1108,17 @@ fn projection_status(tx: &Transaction<'_>, plan: &Plan<'_>, dataset: &Dataset) -
         archived_rows: (total - hot_rows) as u64,
         archived_covered_rows: (covered - hot_covered_rows) as u64,
         legacy_archive_files: legacy_archive_files as u64,
-    }))
+    };
+    budget.encode(&status)?;
+    Ok(Answer::ProjectionStatus(status))
 }
 
 /// Counts the rows that match the query.
-fn count_matches(tx: &Transaction<'_>, dataset: &Dataset) -> Result<Answer> {
+fn count_matches(
+    tx: &Transaction<'_>,
+    dataset: &Dataset,
+    budget: &mut ResultBudget,
+) -> Result<Answer> {
     let Dataset {
         data,
         filter,
@@ -1088,6 +1132,7 @@ fn count_matches(tx: &Transaction<'_>, dataset: &Dataset) -> Result<Answer> {
             |r| r.get::<_, i64>(0),
         )
         .map_err(db_error)?;
+    budget.encode(&serde_json::json!({"count": count}))?;
     Ok(Answer::Count(count as u64))
 }
 
@@ -1096,7 +1141,7 @@ fn answer_facets(
     tx: &Transaction<'_>,
     plan: &Plan<'_>,
     dataset: &Dataset,
-    budget: &mut ResultBudget<'_>,
+    budget: &mut ResultBudget,
 ) -> Result<Answer> {
     let Dataset {
         data,
@@ -1139,27 +1184,21 @@ fn answer_facets(
             ))
         })
         .map_err(db_error)?;
-    let mut result = Facets {
-        services: vec![],
-        loggers: vec![],
-        hosts: vec![],
-        levels: vec![],
-        sources: vec![],
-    };
+    let mut result = Facets::default();
+    budget.encode(&result)?;
     for row in rows {
         plan.check_live()?;
         let (group, value) = row.map_err(db_error)?;
-        serde_json::to_writer(&mut *budget, &value)
-            .map_err(|error| response_too_large().with_source(error))?;
-
-        match group {
-            FACET_SERVICE_GROUP => result.services.push(value),
-            FACET_LOGGER_GROUP => result.loggers.push(value),
-            FACET_HOST_GROUP => result.hosts.push(value),
-            FACET_LEVEL_GROUP => result.levels.push(value),
-            FACET_SOURCE_GROUP => result.sources.push(value),
+        let values = match group {
+            FACET_SERVICE_GROUP => &mut result.services,
+            FACET_LOGGER_GROUP => &mut result.loggers,
+            FACET_HOST_GROUP => &mut result.hosts,
+            FACET_LEVEL_GROUP => &mut result.levels,
+            FACET_SOURCE_GROUP => &mut result.sources,
             _ => unreachable!("facet groups are the five selected columns"),
-        }
+        };
+        budget.item(values.len(), &value)?;
+        values.push(value);
     }
 
     Ok(Answer::Facets(result))
@@ -1172,7 +1211,8 @@ fn answer_histogram(
     plan: &Plan<'_>,
     dataset: &Dataset,
     interval: i64,
-    budget: &mut ResultBudget<'_>,
+    include_errors: bool,
+    budget: &mut ResultBudget,
 ) -> Result<Answer> {
     let bucket_count =
         (i128::from(plan.query.to) - i128::from(plan.query.from) + i128::from(interval) - 1)
@@ -1190,23 +1230,39 @@ fn answer_histogram(
         values,
         ..
     } = dataset;
+    let errors = if include_errors {
+        ",count(*) FILTER (WHERE level >= 50)"
+    } else {
+        ""
+    };
     let mut stmt = tx
         .prepare(&format!(
-            "SELECT CAST(((event_time::HUGEINT-({})) // {interval})*{interval}+{} \
-             AS BIGINT),count(*) FROM ({data}) retained WHERE {filter} \
-             GROUP BY 1 ORDER BY 1",
-            anchor, anchor
+            "SELECT CAST(((event_time::HUGEINT-({anchor})) // {interval})*{interval}+{anchor} \
+             AS BIGINT),count(*){errors} FROM ({data}) retained WHERE {filter} \
+             GROUP BY 1 ORDER BY 1"
         ))
         .map_err(db_error)?;
-    let buckets = budget.collect(
-        stmt.query_map(params_from_iter(values.iter()), |r| {
+    let rows = stmt
+        .query_map(params_from_iter(values.iter()), |r| {
             Ok(HistogramBucket {
                 time: r.get(0)?,
                 count: r.get::<_, i64>(1)? as u64,
+                error_count: if include_errors {
+                    Some(r.get::<_, i64>(2)? as u64)
+                } else {
+                    None
+                },
             })
         })
-        .map_err(db_error)?,
-    )?;
+        .map_err(db_error)?;
+    let mut buckets = Vec::new();
+    budget.encode(&serde_json::json!({"buckets": []}))?;
+    for row in rows {
+        plan.check_live()?;
+        let bucket = row.map_err(db_error)?;
+        budget.item(buckets.len(), &bucket)?;
+        buckets.push(bucket);
+    }
     Ok(Answer::Histogram(buckets))
 }
 
@@ -1234,21 +1290,22 @@ pub(super) fn map_event(r: &duckdb::Row<'_>) -> duckdb::Result<Event> {
     })
 }
 
-// Count JSON bytes without allocating a second serialized copy of each result.
-pub(super) struct ResultBudget<'a> {
-    pub(super) remaining: usize,
-    pub(super) deadline: Option<Instant>,
-    pub(super) cancelled: Option<&'a AtomicBool>,
+/// Counts public JSON bytes, optionally keeping the encoded HTTP search body.
+struct ResultBudget {
+    remaining: usize,
+    json: Option<Vec<u8>>,
 }
 
-impl std::io::Write for ResultBudget<'_> {
+impl std::io::Write for ResultBudget {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if bytes.len() > self.remaining {
             return Err(std::io::Error::other(RESPONSE_BUDGET_MESSAGE));
         }
 
         self.remaining -= bytes.len();
-
+        if let Some(json) = &mut self.json {
+            json.extend_from_slice(bytes);
+        }
         Ok(bytes.len())
     }
 
@@ -1257,24 +1314,20 @@ impl std::io::Write for ResultBudget<'_> {
     }
 }
 
-impl ResultBudget<'_> {
-    fn collect<T: serde::Serialize>(
-        &mut self,
-        rows: impl Iterator<Item = duckdb::Result<T>>,
-    ) -> Result<Vec<T>> {
-        let mut result = Vec::new();
+impl ResultBudget {
+    fn framing(&mut self, bytes: &[u8]) -> Result<()> {
+        std::io::Write::write_all(self, bytes)
+            .map_err(|error| response_too_large().with_source(error))
+    }
 
-        for row in rows {
-            if let (Some(cancelled), Some(deadline)) = (self.cancelled, self.deadline) {
-                check_cancelled(cancelled, deadline)?;
-            }
+    fn encode(&mut self, value: &impl serde::Serialize) -> Result<()> {
+        serde_json::to_writer(self, value).map_err(|error| response_too_large().with_source(error))
+    }
 
-            let row = row.map_err(db_error)?;
-            serde_json::to_writer(&mut *self, &row)
-                .map_err(|error| response_too_large().with_source(error))?;
-            result.push(row);
+    fn item(&mut self, index: usize, value: &impl serde::Serialize) -> Result<()> {
+        if index != 0 {
+            self.framing(b",")?;
         }
-
-        Ok(result)
+        self.encode(value)
     }
 }
