@@ -4,7 +4,7 @@ use super::{
     quote, readers::check_cancelled,
 };
 use crate::model::{Error, ErrorKind};
-use duckdb::{Connection, params};
+use duckdb::Connection;
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -65,17 +65,25 @@ pub(super) struct CompactionRequest<'a> {
 }
 
 #[derive(Clone)]
-pub(super) struct ArtifactGuard {
-    temporary: std::path::PathBuf,
-    final_path: std::path::PathBuf,
-    armed: Arc<AtomicBool>,
+pub(super) struct ArtifactGuard(Arc<Artifact>);
+
+impl ArtifactGuard {
+    fn preserve(&self) {
+        self.0.armed.store(false, Ordering::Release);
+    }
 }
 
-impl Drop for ArtifactGuard {
+struct Artifact {
+    temporary: PathBuf,
+    final_path: PathBuf,
+    armed: AtomicBool,
+}
+
+impl Drop for Artifact {
     fn drop(&mut self) {
         // Cleanup ownership follows every queued publication clone. Only the
         // final owner can unlink an export that never became durable manifest state.
-        if Arc::strong_count(&self.armed) == 1 && self.armed.load(Ordering::Acquire) {
+        if self.armed.load(Ordering::Acquire) {
             let _ = std::fs::remove_file(&self.temporary);
             let _ = std::fs::remove_file(&self.final_path);
         }
@@ -108,16 +116,6 @@ fn count_parquet_rows(
 fn read_back_row_count(conn: &Connection, path: &Path, deadline: QueryDeadline<'_>) -> Result<i64> {
     check_deadline(deadline)?;
     count_parquet_rows(conn, path, Some(deadline))
-}
-
-/// The row count the manifest records for `path`.
-fn manifest_row_count(conn: &Connection, path: &str) -> Result<i64> {
-    conn.query_row(
-        "SELECT row_count FROM archives WHERE path=?",
-        params![path],
-        |r| r.get(0),
-    )
-    .map_err(db_error)
 }
 
 /// The schema recorded by a written archive, with or without promoted columns.
@@ -184,11 +182,11 @@ impl StagedArchive {
     fn new(dir: &Path, name: String) -> Self {
         let final_path = dir.join(&name);
         let temporary = final_path.with_extension("tmp");
-        let artifact = ArtifactGuard {
+        let artifact = ArtifactGuard(Arc::new(Artifact {
             temporary: temporary.clone(),
             final_path: final_path.clone(),
-            armed: Arc::new(AtomicBool::new(true)),
-        };
+            armed: AtomicBool::new(true),
+        }));
         Self {
             name,
             final_path,

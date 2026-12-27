@@ -317,11 +317,13 @@ impl Maintainer {
         *self.deadline.lock().unwrap() = Some(deadline);
 
         cleanup_archives(&self.gate, &self.archives);
-        let _ = self.disk.audit();
+        let measured = self.disk.audit();
 
         match command {
             Maintenance::Archive(before, reply) => self.run_archive(conn, before, &budget, reply),
-            Maintenance::EnforceSize(reply) => self.run_enforce_size(conn, &budget, reply),
+            Maintenance::EnforceSize(reply) => {
+                self.run_enforce_size(conn, &budget, measured, reply)
+            }
             Maintenance::Retain(before, reply) => self.run_retain(conn, before, &budget, reply),
             Maintenance::Compact(reply) => self.run_compact(conn, &budget, reply),
             Maintenance::Stop(_) => unreachable!("stop is handled by the maintenance loop"),
@@ -367,6 +369,7 @@ impl Maintainer {
         &self,
         conn: &mut Connection,
         budget: &MaintenanceBudget,
+        measured: Result<u64>,
         reply: oneshot::Sender<Result<usize>>,
     ) {
         let result = quota::enforce_size(
@@ -374,6 +377,7 @@ impl Maintainer {
             &self.archives,
             &self.disk,
             &self.publication,
+            measured,
             quota::SizeWork {
                 gate: &self.gate,
                 rows: self.export_rows,

@@ -10,7 +10,6 @@ use crate::{
     },
 };
 use duckdb::{Connection, params};
-use std::sync::atomic::Ordering;
 #[cfg(test)]
 use std::{
     sync::{Arc, Mutex, atomic::AtomicBool},
@@ -129,13 +128,13 @@ pub(in crate::storage) fn publish_bounded(
         // An uncertain commit must keep the file for recovery; never unlink a
         // potentially committed object after a transport/durability error.
         if !matches!(present, Ok(0)) {
-            file.artifact.armed.store(false, Ordering::Release);
+            file.artifact.preserve();
         }
 
         return Err(db_error(error));
     }
 
-    file.artifact.armed.store(false, Ordering::Release);
+    file.artifact.preserve();
 
     Ok(count)
 }
