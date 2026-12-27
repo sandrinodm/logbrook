@@ -36,9 +36,10 @@ async fn main() -> Result<()> {
     let work = run_command(command);
     tokio::pin!(work);
 
-    // Dropping the command future runs fixture cleanup before the runtime exits.
+    // ctrl_c installs its handler on first poll. Poll it before the command can
+    // spawn a fixture so even an immediate interrupt runs the fixture's Drop.
     tokio::select! {
-        result = &mut work => result,
+        biased;
         interrupt = tokio::signal::ctrl_c() => {
             interrupt?;
             Err("development command interrupted".into())
@@ -49,6 +50,7 @@ async fn main() -> Result<()> {
             #[cfg(not(unix))]
             { std::future::pending::<()>().await; }
         } => Err("development command terminated".into()),
+        result = &mut work => result,
     }
 }
 
