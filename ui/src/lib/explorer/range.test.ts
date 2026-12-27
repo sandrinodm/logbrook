@@ -78,8 +78,9 @@ describe('zeroFill', () => {
   });
 
   it('places the server buckets and fills the gaps with zero', () => {
-    const filled = zeroFill([{ time: 1_200, count: 7 }], range, 200);
+    const filled = zeroFill([{ time: 1_200, count: 7, error_count: 2 }], range, 200);
     expect(filled.map((slot) => slot.count)).toEqual([0, 7, 0]);
+    expect(filled.map((slot) => slot.error_count)).toEqual([0, 2, 0]);
   });
 
   it('ignores buckets outside the range', () => {

@@ -1,6 +1,10 @@
 # logbrook-ui
 
-A web UI for [Logbrook](../README.md): search and page through events, filter by facet, follow a live tail, and manage indexes. It is a TanStack Start app on Nitro. One Node process serves the pages and a small backend-for-frontend (BFF) that talks to the Logbrook HTTP API. Nothing in the Rust server changed.
+A web UI for [Logbrook](../README.md): search and page through events, filter by facet, follow a live tail, and manage indexes. It is a TanStack Start app on Nitro. One Node process serves the pages and a small backend-for-frontend (BFF) that talks to the Logbrook HTTP API.
+
+For existing deployments, **upgrade the Logbrook API before the UI**. The explorer requests `include_errors=true` on the histogram endpoint so the error overlay counts matching events at level 50 or higher in the same snapshot as the event totals.
+
+Auto-refresh advances relative time ranges while the tab is visible. It skips a tick if the explorer is still loading logs, an older page, facets or the histogram. Each successful replacement releases the previous inactive result from the browser cache. Other searches stay available for back navigation.
 
 The browser never sees a Logbrook token. The BFF reads its tokens from its environment and adds the `Authorization` header itself. A BFF rather than direct browser access, because the Logbrook server sends no CORS headers, accepts only bearer tokens and does not compress responses.
 
@@ -86,7 +90,7 @@ export E2E_TELEMETRY_DISABLED=1              # the CLI reports usage otherwise
 pnpm exec e2e run proxy                      # one file, by name
 pnpm exec e2e run --grep 'pages through'     # tests by title
 pnpm exec e2e run --headed shell-browser     # see the browser
-pnpm exec e2e list                           # the 87 tests, without running them
+pnpm exec e2e list                           # list tests without running them
 ```
 
 A green exit code does not prove every test ran, because skipped and flaky tests also exit 0. `.e2e/report.json` has the counts under `run.summary`, and a failed test leaves `.e2e/results/<test>/trace.md` with its steps and a screenshot. `.e2e/` is not committed; CI uploads it when the job fails.

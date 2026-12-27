@@ -1,7 +1,7 @@
 import type { RefCallback } from 'react';
 
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
-import { getRouteApi } from '@tanstack/react-router';
+import { getRouteApi, useRouter } from '@tanstack/react-router';
 import { Activity, Suspense, lazy, useEffect, useEffectEvent, useRef, useState } from 'react';
 
 import type { Density } from '@/components/display-controls';
@@ -23,7 +23,7 @@ import { LogStreamTable } from '@/components/log-stream-table';
 import { ErrorPanel } from '@/components/query-error-panel';
 import { RangeControls } from '@/components/range-controls';
 import { StructuredFilterBar } from '@/components/structured-filter-bar';
-import { buildPlan, guessChartWidth, planQueries } from '@/lib/explorer/plan';
+import { buildPlan, guessChartWidth, planQueries, releaseRefreshedPlan } from '@/lib/explorer/plan';
 import {
   rangeLengthMs,
   sumBuckets,
@@ -130,6 +130,44 @@ function selectedIdOf(search: ExplorerSearch): string | undefined {
 }
 
 /**
+ * Advances a relative range on a fixed cadence. Skip ticks during navigation, retries or paging so
+ * a slow request can finish before the next refresh replaces its URL.
+ */
+function useAutoRefresh(plan: ExplorerPlan, seconds: RefreshSeconds | undefined, busy: boolean) {
+  const router = useRouter();
+  const navigate = routeApi.useNavigate();
+  const client = useQueryClient();
+  const pending = useRef<{ previous: ExplorerPlan; at: number } | null>(null);
+
+  const tick = useEffectEvent(() => {
+    if (document.hidden || busy || router.state.isLoading) {
+      return;
+    }
+
+    const at = Date.now();
+    pending.current = { previous: plan, at };
+    void navigate({ search: (previous) => applyPatch(previous, { at }), replace: true });
+  });
+
+  useEffect(() => {
+    if (seconds === undefined) {
+      return undefined;
+    }
+    const timer = setInterval(() => tick(), seconds * 1000);
+    return () => clearInterval(timer);
+  }, [seconds]);
+
+  useEffect(() => {
+    const refresh = pending.current;
+    if (busy || refresh === null || plan.range.to !== refresh.at) {
+      return;
+    }
+    pending.current = null;
+    releaseRefreshedPlan(client, refresh.previous, plan);
+  }, [busy, client, plan]);
+}
+
+/**
  * The explorer: filters, histogram, facets, the virtual event table and the inspector, all driven
  * by the URL and reading Logbrook through the proxy.
  *
@@ -161,7 +199,7 @@ export function ExplorerView() {
 }
 
 /**
- * The explorer for a resolved plan: runs the four queries and lays the parts out.
+ * Runs the three queries for a resolved plan and lays out the explorer.
  */
 function ExplorerContent(props: {
   plan: ExplorerPlan;
@@ -188,7 +226,14 @@ function ExplorerContent(props: {
   const logs = useInfiniteQuery(queries.logs);
   const facets = useQuery(queries.facets);
   const histogram = useQuery(queries.histogram);
-  const errors = useQuery(queries.errors);
+
+  // Query can reuse placeholder data across several pending zooms. Align the raw buckets to
+  // this render's range, even when the previous query was itself showing a placeholder.
+  const buckets =
+    histogram.data === undefined
+      ? undefined
+      : zeroFill(histogram.data.buckets, plan.range, plan.intervalMs);
+  const total = histogram.data === undefined ? null : sumBuckets(histogram.data.buckets);
 
   // `useQuery` returns a new result object on every render, but its methods are stable. Taking them
   // out here keeps the callbacks below, and so the components they are passed to, unchanged when
@@ -204,15 +249,6 @@ function ExplorerContent(props: {
   if (selectedEvent !== undefined && selectedEvent !== shownEvent) {
     setShownEvent(selectedEvent);
   }
-
-  /**
-   * Zero-fills a histogram response over the plan's range, or `undefined` before it arrived.
-   */
-  const bucketsOf = (data: typeof histogram.data) =>
-    data === undefined ? undefined : zeroFill(data.buckets, plan.range, plan.intervalMs);
-  const totalBuckets = bucketsOf(histogram.data);
-  const errorBuckets = bucketsOf(errors.data);
-  const total = histogram.data === undefined ? null : sumBuckets(histogram.data.buckets);
 
   const absolute = isAbsoluteRange(deps);
   // When the logs query fails, the table explains it in full. The chart and the facets, which ask
@@ -286,21 +322,13 @@ function ExplorerContent(props: {
     }
   };
 
-  useEffect(() => {
-    if (display.refresh === undefined || absolute) {
-      return undefined;
-    }
-
-    const timer = setInterval(() => {
-      if (!document.hidden) {
-        void navigate({
-          search: (previous) => applyPatch(previous, { at: Date.now() }),
-          replace: true,
-        });
-      }
-    }, display.refresh * 1000);
-    return () => clearInterval(timer);
-  }, [display.refresh, absolute, navigate]);
+  useAutoRefresh(
+    plan,
+    absolute ? undefined : display.refresh,
+    logs.fetchStatus !== 'idle' ||
+      facets.fetchStatus !== 'idle' ||
+      histogram.fetchStatus !== 'idle',
+  );
 
   /**
    * Closes the inspector and puts the focus back on the event grid. The panel is hidden, not
@@ -362,8 +390,7 @@ function ExplorerContent(props: {
       <HistogramChart
         range={plan.range}
         intervalMs={plan.intervalMs}
-        buckets={totalBuckets}
-        errorBuckets={errorBuckets}
+        buckets={buckets}
         total={total}
         error={queryFailed ? null : histogram.error}
         unavailable={queryFailed}

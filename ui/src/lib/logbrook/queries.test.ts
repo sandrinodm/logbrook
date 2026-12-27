@@ -92,6 +92,12 @@ describe('logsInfiniteQuery', () => {
   it('puts the frozen range and the default page size in the key', () => {
     const options = logsInfiniteQuery('a', { from: 1, to: 2 });
 
-    expect(options.queryKey).toEqual(['logbrook', 'logs', 'a', { limit: 500, from: 1, to: 2 }]);
+    expect(options.queryKey).toEqual([
+      'logbrook',
+      'index',
+      'a',
+      'logs',
+      { limit: 500, from: 1, to: 2 },
+    ]);
   });
 });

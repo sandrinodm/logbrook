@@ -26,7 +26,7 @@ const SPACING_MILLIS = 1000;
 /**
  * Every n-th fixture event is an error (level 50); the rest are info (30).
  */
-const ERROR_EVERY = 10;
+export const ERROR_EVERY = 10;
 
 /**
  * A time range, in Unix milliseconds, that covers every fixture event.

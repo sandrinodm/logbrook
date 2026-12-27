@@ -1,6 +1,6 @@
 import type { QueryClient } from '@tanstack/react-query';
 
-import { noop } from '@tanstack/react-query';
+import { hashKey, noop } from '@tanstack/react-query';
 
 import type { LogbrookClient } from '@/lib/logbrook/client';
 import type { LogFilters, TimeRange } from '@/lib/logbrook/types';
@@ -14,18 +14,13 @@ import { pickIntervalMs } from './range.ts';
 import { filtersOf, resolveTimeRange, textOf } from './search.ts';
 
 /**
- * Lowest level counted as an error in the histogram overlay.
- */
-export const ERROR_LEVEL = 50;
-
-/**
  * Horizontal padding of the histogram, in pixels, which the loader subtracts from the window width
  * to guess the chart width before the chart has been measured.
  */
 export const HISTOGRAM_PADDING_PX = 32;
 
 /**
- * Everything the explorer's four requests are built from: the index, the frozen range, the filters
+ * Everything the explorer's three requests are built from: the index, the frozen range, the filters
  * and the histogram interval.
  */
 export type ExplorerPlan = {
@@ -73,25 +68,24 @@ export function buildPlan(
 }
 
 /**
- * Returns the query options of the four requests: the log pages, the facets, the histogram of all
- * matching events (whose bucket sum is the total) and the histogram of errors for the overlay.
- *
- * The error histogram uses the stricter of 50 and the active minimum level, because `min_level` is
- * the only level filter the API has.
+ * Returns the log pages, facets and a histogram with matching event and error counts from the same
+ * snapshot. The sum of the bucket counts gives the total number of matches.
  */
 export function planQueries(plan: ExplorerPlan, client: LogbrookClient = browserClient) {
   const { index, range, filters, intervalMs } = plan;
-  const errorFilters = { ...filters, minLevel: Math.max(ERROR_LEVEL, filters.minLevel ?? 0) };
   return {
     logs: logsInfiniteQuery(index, { ...range, ...filters }, client),
     facets: facetsQuery(index, range, filters, client),
-    histogram: histogramQuery(index, { ...range, ...filters, intervalMs }, client),
-    errors: histogramQuery(index, { ...range, ...errorFilters, intervalMs }, client),
+    histogram: histogramQuery(
+      index,
+      { ...range, ...filters, intervalMs, includeErrors: true },
+      client,
+    ),
   };
 }
 
 /**
- * Starts the four requests without waiting for them, so they run while the route's component chunk
+ * Starts the three requests without waiting for them, so they run while the route's component chunk
  * downloads. Failures are shown by the component that reads the same queries.
  */
 export function startPlanQueries(queryClient: QueryClient, plan: ExplorerPlan): void {
@@ -99,7 +93,48 @@ export function startPlanQueries(queryClient: QueryClient, plan: ExplorerPlan): 
   void queryClient.infiniteQuery(queries.logs).catch(noop);
   void queryClient.query(queries.facets).catch(noop);
   void queryClient.query(queries.histogram).catch(noop);
-  void queryClient.query(queries.errors).catch(noop);
+}
+
+/**
+ * Releases only the inactive results an automatic refresh successfully replaced. A filter or index
+ * change during the refresh belongs to the user's navigation history.
+ */
+export function releaseRefreshedPlan(
+  client: QueryClient,
+  previous: ExplorerPlan,
+  current: ExplorerPlan,
+): void {
+  const span = previous.range.to - previous.range.from;
+  if (
+    previous.range.to === current.range.to ||
+    span !== current.range.to - current.range.from ||
+    previous.index !== current.index ||
+    hashKey([previous.filters]) !== hashKey([current.filters])
+  ) {
+    return;
+  }
+
+  const old = planQueries(previous);
+  const next = planQueries(current);
+  for (const name of ['logs', 'facets', 'histogram'] as const) {
+    if (client.getQueryState(next[name].queryKey)?.status !== 'success') {
+      continue;
+    }
+
+    client.removeQueries({ queryKey: old[name].queryKey, exact: true, type: 'inactive' });
+    // The route loader can prefetch a different bucket width before the chart is measured.
+    if (name === 'histogram') {
+      const intervalMs = pickIntervalMs(span, guessChartWidth());
+      if (intervalMs !== previous.intervalMs) {
+        const loader = planQueries({ ...previous, intervalMs });
+        client.removeQueries({
+          queryKey: loader.histogram.queryKey,
+          exact: true,
+          type: 'inactive',
+        });
+      }
+    }
+  }
 }
 
 /**

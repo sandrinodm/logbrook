@@ -1,6 +1,6 @@
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { ArrowDown } from 'lucide-react';
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 
 import type { TailSnapshot } from '@/lib/logbrook/tail';
 import type { LogEvent } from '@/lib/logbrook/types';
@@ -64,13 +64,14 @@ export function TailList({ snapshot, emptyText }: TailListProps) {
 
   const shown = frozen ?? snapshot;
   const events = shown.events;
+  const getItemKey = useCallback((index: number) => events[index]?.id ?? index, [events]);
   // oxlint-disable-next-line react/incompatible-library, react-hooks-js/incompatible-library -- opted out above with 'use no memo'
   const virtualizer = useVirtualizer({
     count: events.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ROW_HEIGHT_PX,
     overscan: OVERSCAN_ROWS,
-    getItemKey: (index) => events[index]?.id ?? index,
+    getItemKey,
     useScrollendEvent: true,
   });
 

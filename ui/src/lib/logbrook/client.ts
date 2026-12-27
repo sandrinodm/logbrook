@@ -202,6 +202,9 @@ function histogramQuery(params: HistogramParams): string {
   if (params.intervalMs !== undefined) {
     query.set('interval_ms', String(params.intervalMs));
   }
+  if (params.includeErrors) {
+    query.set('include_errors', 'true');
+  }
 
   return query.toString();
 }

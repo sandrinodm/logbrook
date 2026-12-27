@@ -165,6 +165,11 @@ export type HistogramBucket = {
    * Number of matching events in the bucket.
    */
   readonly count: number;
+
+  /**
+   * Matching events at level 50 or higher, present when `include_errors` was requested.
+   */
+  readonly error_count?: number;
 };
 
 /**
@@ -333,4 +338,9 @@ export type HistogramParams = TimeRange &
      * interval that stays within 2,000 buckets.
      */
     readonly intervalMs?: number;
+
+    /**
+     * Ask for error counts alongside the total in each bucket.
+     */
+    readonly includeErrors?: boolean;
   };
