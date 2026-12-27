@@ -97,6 +97,8 @@ pub(super) fn footprint(root: &Path) -> Result<DiskFootprint> {
 
 pub(super) struct DiskBudget {
     directory: PathBuf,
+    #[cfg(test)]
+    audits: AtomicU64,
     pub(super) limit: Option<u64>,
     archives: AtomicU64,
     temporary: AtomicU64,
@@ -111,6 +113,8 @@ impl DiskBudget {
     pub(super) fn new(directory: PathBuf, limit: Option<u64>) -> Result<Arc<Self>> {
         let budget = Arc::new(Self {
             directory,
+            #[cfg(test)]
+            audits: AtomicU64::new(0),
             limit,
             archives: AtomicU64::new(0),
             temporary: AtomicU64::new(0),
@@ -134,6 +138,8 @@ impl DiskBudget {
             return Ok(0);
         }
 
+        #[cfg(test)]
+        self.audits.fetch_add(1, Ordering::Relaxed);
         let snapshot = footprint(&self.directory)?;
         self.archives.store(snapshot.archives, Ordering::Release);
         self.temporary.store(snapshot.temporary, Ordering::Release);
@@ -304,7 +310,7 @@ fn expire_oldest_archive(
 ) -> Result<Option<usize>> {
     let oldest: Option<i64> = conn
         .query_row(
-            "SELECT max_time FROM archives ORDER BY min_time,max_time,path LIMIT 1",
+            "SELECT max_time FROM archives ORDER BY max_time,min_time,path LIMIT 1",
             [],
             |row| row.get(0),
         )
@@ -360,11 +366,22 @@ pub(super) fn enforce_size(
     archives: &Path,
     budget: &Arc<DiskBudget>,
     writer: &mpsc::Sender<Write>,
+    measured: Result<u64>,
     work: SizeWork<'_>,
 ) -> Result<usize> {
     let Some(limit) = budget.limit else {
         return Ok(0);
     };
+
+    // The command just cleaned up and audited. Only reuse that measurement
+    // on the no-pressure path. Errors and outstanding reservations get a fresh walk.
+    if measured.is_ok_and(|bytes| bytes < limit)
+        && budget.reserved.load(Ordering::Acquire) == 0
+        && !budget.blocked.load(Ordering::Acquire)
+    {
+        work.budget.check()?;
+        return Ok(0);
+    }
 
     cleanup_archives(work.gate, archives);
     let mut total = budget.audit()?;
@@ -385,21 +402,21 @@ pub(super) fn enforce_size(
 
     for _ in 0..MAX_EXPIRY_ROUNDS {
         work.budget.check()?;
+        // A previous pass may already have expired enough data. Do not advance
+        // the cutoff until those files have been unlinked and remeasured.
+        if maintenance_gate(work.gate, work.budget)?.pending_count() > 0 {
+            return Err(size_error());
+        }
         let Some(expired) = expire_oldest_archive(conn, archives, writer, &work)? else {
             break;
         };
         expired_rows = expired_rows.saturating_add(expired);
 
         cleanup_archives(work.gate, archives);
-        let previous = total;
         total = budget.audit()?;
 
         if total < limit {
             return Ok(expired_rows);
-        }
-
-        if maintenance_gate(work.gate, work.budget)?.pending_count() > 0 && total >= previous {
-            return Err(size_error());
         }
 
         // WAL from manifest mutation can outweigh a tiny expired Parquet file.
@@ -495,6 +512,37 @@ mod tests {
         drop(reservation);
 
         assert_eq!(budget.reserved.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn size_check_reuses_only_an_unpressured_successful_audit() {
+        let directory = tempfile::tempdir().unwrap();
+        let disk = DiskBudget::new(directory.path().to_owned(), Some(1000)).unwrap();
+        let gate = Arc::new(Mutex::new(ArchiveLeases::default()));
+        let (writer, _rx) = mpsc::channel(1);
+        let mut conn = Connection::open_in_memory().unwrap();
+        let budget = MaintenanceBudget {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+        let mut extra_walks = |measured| {
+            let before = disk.audits.load(Ordering::Relaxed);
+            let work = SizeWork {
+                gate: &gate,
+                rows: 10,
+                budget: &budget,
+            };
+            let rows =
+                enforce_size(&mut conn, directory.path(), &disk, &writer, measured, work).unwrap();
+            assert_eq!(rows, 0);
+            disk.audits.load(Ordering::Relaxed) - before
+        };
+
+        assert_eq!(extra_walks(disk.audit()), 0);
+        assert_eq!(extra_walks(Err(size_error())), 1);
+        assert_eq!(extra_walks(Ok(1000)), 1);
+        let _reservation = disk.reserve(10).unwrap();
+        assert_eq!(extra_walks(disk.audit()), 1);
     }
 
     #[test]

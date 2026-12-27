@@ -56,7 +56,7 @@ The raw and decoded budgets limit memory held by HTTP request bodies. A request 
 | `504` | Query deadline; the reader worker stays busy until DuckDB stops the query |
 | `507` | The index has reached its disk target |
 
-Retention is by event time. Live ingestion rejects events older than the retention window or more than `max_future_skew_ms` (default five minutes) in the future, and rechecks the stored expiry cutoff at commit. Offline imports accept historical timestamps, so configure retention to cover imported data before serving it. Expired events disappear from queries immediately, but an archive file is deleted only when every event in it has expired; partly expired files aren't rewritten. Compaction merges small files in the same event-time partition.
+Retention is by event time. Live ingestion rejects events older than the retention window or more than `max_future_skew_ms` (default five minutes) in the future, and rechecks the stored expiry cutoff at commit. Offline imports accept historical timestamps, so configure retention to cover imported data before serving it. Expired events disappear from queries immediately, but an archive file is deleted only when every event in it has expired. Under disk pressure, maintenance advances the cutoff just past the earliest archive end time. Files ending together expire together. It waits for pinned files to be released and remeasures usage before advancing again. Overlapping archives retain their later events.
 
 Set inherited defaults at the top level and per-index overrides in `[indexes.<name>]`:
 

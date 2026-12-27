@@ -1466,7 +1466,7 @@ async fn idle_reader_takes_shared_queue_while_other_reader_is_busy() {
 }
 
 #[tokio::test]
-async fn size_retention_respects_reader_epochs_then_resumes_admission() {
+async fn size_retention_uses_earliest_end_across_overlaps_and_pinned_retries() {
     let dir = tempfile::tempdir().unwrap();
     let base = StorageConfig {
         data_dir: dir.path().to_owned(),
@@ -1475,12 +1475,14 @@ async fn size_retention_respects_reader_epochs_then_resumes_admission() {
     let seed = Storage::open(base.clone()).unwrap();
     let mut random = 1u64;
 
-    for time in [10, 20, 30] {
+    // The earliest start belongs to the newest archive. Both shorter
+    // archives share an end time and must expire at the same cutoff.
+    for (first, last) in [(10, 50), (12, 20), (13, 20)] {
         let mut events = Vec::new();
 
-        for _ in 0..100 {
+        for i in 0..100 {
             let mut item = event();
-            item.event_time = time;
+            item.event_time = if i < 50 { first } else { last };
             let mut message = String::new();
 
             for _ in 0..1024 {
@@ -1495,9 +1497,12 @@ async fn size_retention_respects_reader_epochs_then_resumes_admission() {
         }
 
         seed.append("a".into(), events).await.unwrap();
-        seed.archive(time + 1).await.unwrap();
+        seed.archive(last + 1).await.unwrap();
     }
 
+    let mut hot = event();
+    hot.event_time = 30;
+    seed.append("a".into(), vec![hot]).await.unwrap();
     seed.shutdown().await.unwrap();
 
     let total = quota::footprint(dir.path()).unwrap().total();
@@ -1511,7 +1516,7 @@ async fn size_retention_respects_reader_epochs_then_resumes_admission() {
 
     let db = Storage::open(StorageConfig {
         max_size_bytes: Some(target),
-        ..base
+        ..base.clone()
     })
     .unwrap();
     let lease = db
@@ -1541,6 +1546,16 @@ async fn size_retention_respects_reader_epochs_then_resumes_admission() {
         .count();
     assert_eq!(files_before, 3);
 
+    assert_eq!(
+        db.enforce_size_limit().await.unwrap_err().kind,
+        ErrorKind::SizeLimit
+    );
+    assert_eq!(
+        db.inner.metrics.retention_before_ms.load(Ordering::Acquire),
+        21
+    );
+    assert_eq!(db.inner.archive_leases.lock().unwrap().pending_count(), 2);
+
     drop(lease);
     db.enforce_size_limit().await.unwrap();
 
@@ -1548,7 +1563,7 @@ async fn size_retention_respects_reader_epochs_then_resumes_admission() {
         std::fs::read_dir(dir.path().join("archives"))
             .unwrap()
             .count(),
-        2
+        1
     );
     assert!(quota::footprint(dir.path()).unwrap().total() < target);
 
@@ -1556,19 +1571,35 @@ async fn size_retention_respects_reader_epochs_then_resumes_admission() {
     fresh.event_time = 40;
 
     assert_eq!(db.append("a".into(), vec![fresh]).await.unwrap(), 1);
-    assert_eq!(
-        db.count(Query {
-            from: 0,
-            to: 100,
-            limit: 1000,
-            ..Query::default()
-        })
-        .await
-        .unwrap(),
-        201
-    );
-
+    let q = Query {
+        from: 0,
+        to: 100,
+        limit: 1000,
+        ..Query::default()
+    };
+    assert_eq!(db.count(q.clone()).await.unwrap(), 52);
     db.shutdown().await.unwrap();
+    let reopened = Storage::open(base).unwrap();
+    reopened.retain(11).await.unwrap();
+    assert_eq!(
+        reopened
+            .inner
+            .metrics
+            .retention_before_ms
+            .load(Ordering::Acquire),
+        21
+    );
+    let page = reopened.search(q).await.unwrap();
+    assert_eq!(page.events.len(), 52);
+    assert!(page.events.iter().any(|event| event.event_time == 30));
+    assert_eq!(
+        page.events
+            .iter()
+            .filter(|event| event.event_time == 50)
+            .count(),
+        50
+    );
+    reopened.shutdown().await.unwrap();
 }
 
 #[tokio::test]

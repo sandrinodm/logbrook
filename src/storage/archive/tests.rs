@@ -152,3 +152,66 @@ fn smaller_archives_compact_behind_large_singleton_within_limits() {
         .is_none()
     );
 }
+
+#[test]
+fn concurrent_artifact_drops_clean_abandoned_files_and_preserve_uncertain_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    for preserve in [false, true] {
+        let staged = super::StagedArchive::new(dir.path(), "archive.parquet".into());
+        std::fs::write(&staged.final_path, b"data").unwrap();
+        if !preserve {
+            std::fs::write(&staged.temporary, b"staged").unwrap();
+        }
+
+        let barrier = std::sync::Barrier::new(2);
+        let writer = staged.artifact.clone();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                if preserve {
+                    writer.preserve();
+                }
+                barrier.wait();
+                drop(writer);
+            });
+            barrier.wait();
+            drop(staged.artifact);
+        });
+        assert_eq!(staged.final_path.exists(), preserve);
+        assert!(!staged.temporary.exists());
+    }
+}
+
+#[test]
+fn recovery_checks_legacy_counts_before_cleaning_orphans() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = Connection::open_in_memory().unwrap();
+    migrate(&mut conn).unwrap();
+    conn.execute_batch(
+        "INSERT INTO events VALUES(1,'s',10,10,2,NULL,NULL,NULL,NULL,'msg','{}');
+         UPDATE ingest_state SET next_id=2",
+    )
+    .unwrap();
+    let file = export(&mut conn, dir.path(), 20).unwrap().unwrap();
+    let path = dir.path().join(&file.path);
+    publish(&mut conn, file).unwrap();
+    conn.execute(
+        "UPDATE archives SET min_id=NULL,file_bytes=NULL,row_count=2",
+        [],
+    )
+    .unwrap();
+    let orphan = dir.path().join("orphan.parquet");
+    std::fs::write(&orphan, b"orphan").unwrap();
+    let error = recover(&conn, dir.path()).unwrap_err();
+    assert_eq!(error.kind, crate::model::ErrorKind::Integrity);
+    assert!(orphan.exists());
+
+    conn.execute("UPDATE archives SET row_count=1", []).unwrap();
+    recover(&conn, dir.path()).unwrap();
+    assert!(!orphan.exists());
+    let bounds: (i64, u64) = conn
+        .query_row("SELECT min_id,file_bytes FROM archives", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(bounds, (1, path.metadata().unwrap().len()));
+}
