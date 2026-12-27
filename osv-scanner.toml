@@ -1,0 +1,5 @@
+# Revisit the maintenance notice when DuckDB updates Arrow. Keep all other Chrono advisories active.
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+effectiveUntil = 2027-03-31
+reason = "DuckDB 2.0.1 requires Arrow 60, which still depends on Chrono. No patched release exists."
