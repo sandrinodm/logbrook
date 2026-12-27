@@ -14,14 +14,14 @@ name = "logbrook-dev"
 path = "src/main.rs"
 
 [dependencies]
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+jiff = { version = "1", default-features = false, features = ["std"] }
 clap = { version = "4.5", features = ["derive"] }
 futures-util = "0.3"
 flate2 = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json"] }
 semver = "1"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = "1.0.157"
 sha2 = "0.11.1"
 tar = "0.4"
 tempfile = "3"

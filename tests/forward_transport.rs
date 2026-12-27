@@ -19,6 +19,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::watch,
 };
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
 fn config(root: &std::path::Path) -> Config {
     let mut config = Config::default();
@@ -435,12 +436,11 @@ fn fixture(name: &str) -> std::path::PathBuf {
         .join(name)
 }
 
-fn certs(name: &str) -> Vec<tokio_rustls::rustls::pki_types::CertificateDer<'static>> {
-    rustls_pemfile::certs(&mut std::io::BufReader::new(
-        std::fs::File::open(fixture(name)).unwrap(),
-    ))
-    .collect::<Result<Vec<_>, _>>()
-    .unwrap()
+fn certs(name: &str) -> Vec<CertificateDer<'static>> {
+    CertificateDer::pem_file_iter(fixture(name))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
 }
 
 fn tls_client(identity: bool) -> tokio_rustls::TlsConnector {
@@ -452,17 +452,13 @@ fn tls_client(identity: bool) -> tokio_rustls::TlsConnector {
     }
 
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
     .with_root_certificates(roots);
     let client = if identity {
-        let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(
-            std::fs::File::open(fixture("client.key")).unwrap(),
-        ))
-        .unwrap()
-        .unwrap();
+        let key = PrivateKeyDer::from_pem_file(fixture("client.key")).unwrap();
         builder
             .with_client_auth_cert(certs("client.pem"), key)
             .unwrap()
