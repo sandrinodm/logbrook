@@ -180,7 +180,7 @@ The queue is only in memory: records still queued are lost if the process is kil
 
 ### Shutdown
 
-`close()` waits for the transport to deliver everything, including partial batches and retries, then ends the worker and waits for it to exit. This relies on the delivery-aware flush in thread-stream 4.2.0, which `package.json` pins through `overrides`. A delivery error makes `close()` fail, and the worker is ended anyway. On success the helper doesn't call `process.exit()`.
+`close()` waits for the transport to deliver everything, including partial batches and retries, then ends the worker and waits for it to exit. This relies on the delivery-aware flush in thread-stream 4.2.1, which `package.json` pins through `overrides`. A delivery error makes `close()` fail, and the worker is ended anyway. On success the helper doesn't call `process.exit()`.
 
 Pino's worker `end()` blocks the main thread and gives the worker about 10 seconds to finish. Flushing first lets a slow backlog drain asynchronously before that, so request handling and timers keep running during delivery. The flush has no overall deadline; each HTTP attempt still uses `HTTP_TIMEOUT_MS`, so a long backlog can take a long time. A process manager that kills the process before delivery finishes still loses the queued records.
 
