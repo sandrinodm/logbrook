@@ -1864,6 +1864,125 @@ fn newer_readers_do_not_pin_retired_generation_files() {
     drop(newer);
 }
 
+#[tokio::test]
+async fn established_tail_retries_a_full_reader_queue_at_the_last_checkpoint() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut config = crate::config::Config::default();
+    config.storage.data_dir = root.path().to_owned();
+    config.storage.queue_capacity = 1;
+    config.storage.reader_threads = 1;
+    config.tail_poll_ms = 30_000;
+    config
+        .read_tokens
+        .insert("synthetic-reader-token".into(), vec![]);
+    let db = Storage::open(config.storage.clone()).unwrap();
+    db.append("source".into(), vec![event()]).await.unwrap();
+    let app = crate::http::router(db.clone(), config);
+    let connect = || {
+        app.clone().oneshot(
+            Request::builder()
+                .uri("/logs/tail")
+                .header("authorization", "Bearer synthetic-reader-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let mut body = connect().await.unwrap().into_body();
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(first.starts_with(b"event: cursor"));
+
+    // Reserve the only queue slot without relying on a slow SQL statement.
+    let held = db.inner.reader_queue.reserve().await.unwrap();
+    assert_eq!(
+        connect().await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    db.append("source".into(), vec![event()]).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), body.frame())
+            .await
+            .is_err()
+    );
+    drop(held);
+    for expected in ["event: log", "event: cursor"] {
+        let frame = tokio::time::timeout(Duration::from_secs(3), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        let frame = std::str::from_utf8(&frame).unwrap();
+        assert!(frame.starts_with(expected), "{frame}");
+        if expected == "event: log" {
+            assert!(frame.contains(r#""id":"2""#));
+        }
+    }
+    drop(body);
+    db.shutdown().await.unwrap();
+}
+
+#[test]
+fn caught_up_tail_validates_retention_without_loading_a_dataset() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = database(&dir.path().join("events.duckdb"));
+    append(&mut conn, "a", &[event()]).unwrap();
+    // Any attempt to select archives will now fail.
+    conn.execute_batch("DROP TABLE archives").unwrap();
+    let gate = Arc::new(Mutex::new(ArchiveLeases::default()));
+    let cancelled = AtomicBool::new(false);
+    let q = Query {
+        from: 0,
+        to: 100,
+        limit: 10,
+        ..Query::default()
+    };
+    let read = |conn: &mut Connection, after, max_bytes| {
+        query::run_query(
+            conn,
+            dir.path(),
+            &q,
+            Operation::Tail(Some(after)),
+            max_bytes,
+            &gate,
+            query::QueryDeadline {
+                cancelled: &cancelled,
+                at: Instant::now() + Duration::from_secs(10),
+            },
+        )
+    };
+    let token = crate::query_cursor::encode_tail(&q, 1).unwrap();
+    let Answer::Search(page) = read(&mut conn, 1, token.len() + 36).unwrap() else {
+        panic!()
+    };
+    assert!(page.events.is_empty());
+    assert_eq!(page.next_cursor.as_ref(), Some(&token));
+    assert!(matches!(
+        read(&mut conn, 1, token.len() + 35),
+        Err(Error {
+            kind: ErrorKind::TooLarge,
+            ..
+        })
+    ));
+    assert!(read(&mut conn, 2, usize::MAX).is_err());
+    conn.execute_batch("UPDATE retention_state SET expired_through=1")
+        .unwrap();
+    assert!(matches!(
+        read(&mut conn, 0, usize::MAX),
+        Err(Error {
+            kind: ErrorKind::CursorExpired,
+            ..
+        })
+    ));
+}
+
 #[test]
 fn initial_tail_checkpoint_skips_archive_files_but_replay_checks_integrity() {
     let dir = tempfile::tempdir().unwrap();

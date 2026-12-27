@@ -386,6 +386,53 @@ async fn tail_resumes_by_ingestion_id_and_limits_subscribers() {
 }
 
 #[tokio::test]
+async fn tail_resumes_after_the_last_delivered_frame_of_a_partial_page() {
+    use http_body_util::BodyExt;
+
+    let (_directory, storage, app) = setup_with(|config| config.max_page_size = 2);
+    let events = (1..=4)
+        .map(|id| json!({"time": id, "level": 30, "msg": "event"}))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            "/logs/ingest",
+            "producer-token-123456",
+            "application/json",
+            serde_json::to_string(&events).unwrap(),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let connect = |token: &str| {
+        app.clone().oneshot(
+            Request::builder()
+                .uri("/logs/tail")
+                .header("authorization", "Bearer reader-token-123456")
+                .header("last-event-id", token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let token = |id| tail_token(id, None, &["alpha"], json!({}));
+    let mut body = connect(&token(0)).await.unwrap().into_body();
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    drop(body);
+    let mut body = connect(frame_id(std::str::from_utf8(&first).unwrap()))
+        .await
+        .unwrap()
+        .into_body();
+    for id in 2..=4 {
+        let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(frame_id(std::str::from_utf8(&frame).unwrap()), token(id));
+    }
+    drop(body);
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn streamed_body_limit_and_decoded_admission_are_bounded() {
     let (_directory, storage, app) = setup_with(|config| {
         config.max_body_bytes = 256;
