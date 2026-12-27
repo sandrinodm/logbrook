@@ -82,8 +82,7 @@ export function retryDelayMs(attemptIndex: number, error: unknown): number {
  */
 export const logbrookKeys = {
   /**
-   * Key of the index list the read token can reach. Every other index key starts with it, so
-   * invalidating it refreshes them all.
+   * Key of the index list the read token can reach. The management list shares this prefix.
    */
   indexes: () => ['logbrook', 'indexes'] as const,
 
@@ -99,21 +98,27 @@ export const logbrookKeys = {
   metrics: () => ['logbrook', 'metrics'] as const,
 
   /**
+   * Shared prefix for all cached results that belong to one incarnation of an index.
+   */
+  indexData: (index: string) => ['logbrook', 'index', index] as const,
+
+  /**
    * Key of a log search; the params include the frozen time range and filters.
    */
-  logs: (index: string, params: SearchParams) => ['logbrook', 'logs', index, params] as const,
+  logs: (index: string, params: SearchParams) =>
+    [...logbrookKeys.indexData(index), 'logs', params] as const,
 
   /**
    * Key of the facets of a range and filters.
    */
   facets: (index: string, range: TimeRange, filters: LogFilters) =>
-    ['logbrook', 'facets', index, range, filters] as const,
+    [...logbrookKeys.indexData(index), 'facets', range, filters] as const,
 
   /**
    * Key of a histogram request.
    */
   histogram: (index: string, params: HistogramParams) =>
-    ['logbrook', 'histogram', index, params] as const,
+    [...logbrookKeys.indexData(index), 'histogram', params] as const,
 };
 
 /**
@@ -202,9 +207,8 @@ export function facetsQuery(
 }
 
 /**
- * Query options for a histogram. The explorer also asks for one with `minLevel: 50` to draw errors
- * on top of the total, and sums the buckets of the unfiltered one for the event count instead of
- * calling `/logs/count`.
+ * Query options for a histogram. The explorer asks for error counts in the same buckets and sums
+ * their event counts to avoid calling `/logs/count`.
  */
 export function histogramQuery(
   index: string,

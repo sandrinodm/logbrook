@@ -160,7 +160,7 @@ struct App {
     registry: Option<IndexRegistry>,
     index: Option<String>,
     storage: Storage,
-    config: Config,
+    config: Arc<Config>,
 
     requests: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
@@ -207,7 +207,7 @@ fn router_inner(storage: Storage, config: Config, registry: Option<IndexRegistry
         bytes: Arc::new(Semaphore::new(config.max_decoded_bytes)),
         raw_bytes: Arc::new(Semaphore::new(config.max_inflight_body_bytes)),
         metrics_jobs: Arc::new(Semaphore::new(1)),
-        config,
+        config: Arc::new(config),
         rejected: Arc::new(AtomicU64::new(0)),
         durations: Arc::new(Mutex::new(BTreeMap::new())),
         overloads: Arc::new(Mutex::new(BTreeMap::new())),
@@ -648,7 +648,7 @@ async fn append(
         raw_permit,
     } = receive_body(&app, request.into_body()).await?;
 
-    let config = app.config.clone();
+    let config = Arc::clone(&app.config);
     let budget = Arc::clone(&app.bytes);
     // The admission and raw permits return with the parse result, so they outlive it.
     let (parsed, _admission, _raw) = tokio::task::spawn_blocking(move || {
@@ -696,14 +696,14 @@ async fn search(
     Extension(app): Extension<App>,
     headers: HeaderMap,
     filters: Result<Params<SearchFilters>, QueryRejection>,
-) -> Result<Json<crate::model::SearchResult>, Error> {
+) -> Result<Response, Error> {
     let LogQuery { query, .. } = query(&app, &headers, query_params(filters)?.into())?;
     let page = app
         .storage
-        .search(query)
+        .search_json(query)
         .await
         .map_err(|e| query_error(&app, e))?;
-    Ok(Json(page))
+    Ok(([(header::CONTENT_TYPE, "application/json")], page).into_response())
 }
 
 async fn count(
@@ -740,10 +740,14 @@ async fn histogram(
     headers: HeaderMap,
     filters: Result<Params<HistogramFilters>, QueryRejection>,
 ) -> Result<Json<Value>, Error> {
-    let LogQuery { query, interval_ms } = query(&app, &headers, query_params(filters)?.into())?;
+    let LogQuery {
+        query,
+        interval_ms,
+        include_errors,
+    } = query(&app, &headers, query_params(filters)?.into())?;
     let buckets = app
         .storage
-        .histogram(query, interval_ms)
+        .histogram_with_errors(query, interval_ms, include_errors)
         .await
         .map_err(|e| query_error(&app, e))?;
 

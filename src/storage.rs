@@ -226,8 +226,9 @@ struct Inner {
     projection: Option<projection::ProjectionLayout>,
     writer: mpsc::Sender<Write>,
     maintenance: mpsc::Sender<Maintenance>,
-    readers: Vec<mpsc::Sender<Read>>,
-    interrupts: Vec<Arc<dyn Fn(u64) + Send + Sync>>,
+    reader_queue: mpsc::Sender<Read>,
+    reader_count: usize,
+    interrupts: Arc<[readers::ReaderInterrupt]>,
     query_progress: Vec<ProgressHandle>,
     maintenance_progress: ProgressHandle,
     next: AtomicU64,
@@ -255,6 +256,9 @@ struct Inner {
 #[derive(Default)]
 struct Metrics {
     retention_before_ms: AtomicI64,
+    oldest_eligible_hot_ms: AtomicI64,
+    archive_export_bytes: AtomicU64,
+    archive_compaction_bytes: AtomicU64,
     busy_readers: AtomicU64,
     timeouts: AtomicU64,
     maintenance_failures: AtomicU64,
@@ -447,6 +451,8 @@ impl Storage {
             .map_err(db_error)?;
         let metrics = Arc::new(Metrics {
             retention_before_ms: AtomicI64::new(retention_before),
+            // An exclusive cutoff can never make i64::MAX eligible.
+            oldest_eligible_hot_ms: AtomicI64::new(i64::MAX),
             ..Metrics::default()
         });
 
@@ -528,7 +534,8 @@ impl Storage {
             archives: archives.clone(),
             max_result_bytes: config.max_query_bytes,
         };
-        let (readers, interrupts) = spawn_reader_side(
+        let reader_count = reader_connections.len();
+        let (reader_queue, interrupts) = spawn_reader_side(
             reader_connections,
             config.queue_capacity.max(1),
             &shared,
@@ -540,8 +547,9 @@ impl Storage {
                 projection,
                 writer: writer_tx,
                 maintenance,
-                readers,
-                interrupts,
+                reader_queue,
+                reader_count,
+                interrupts: interrupts.into(),
                 query_progress,
                 maintenance_progress,
                 next: AtomicU64::new(0),
@@ -605,26 +613,37 @@ impl Storage {
             std::fs::metadata(self.inner.data_dir.join("events.duckdb.wal")).map_or(0, |m| m.len());
         let mut files = 0;
         let mut archived_bytes = 0;
+        let mut staged_bytes = 0;
 
         if let Ok(entries) = std::fs::read_dir(self.inner.data_dir.join("archives")) {
             for entry in entries.flatten() {
-                if entry.path().extension().is_some_and(|ext| ext == "parquet") {
-                    files += 1;
-                    archived_bytes += entry.metadata().map_or(0, |m| m.len());
+                match entry.path().extension().and_then(|ext| ext.to_str()) {
+                    Some("parquet") => {
+                        files += 1;
+                        archived_bytes += entry.metadata().map_or(0, |m| m.len());
+                    }
+                    Some("tmp") => staged_bytes += entry.metadata().map_or(0, |m| m.len()),
+                    _ => {}
                 }
             }
         }
 
-        let temp_bytes = std::fs::read_dir(self.inner.data_dir.join("temp")).map_or(0, |entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.metadata().map_or(0, |m| m.len()))
-                .sum::<u64>()
-        });
+        let spill_bytes =
+            std::fs::read_dir(self.inner.data_dir.join("temp")).map_or(0, |entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.metadata().map_or(0, |m| m.len()))
+                    .sum::<u64>()
+            });
+        let temp_bytes = staged_bytes + spill_bytes;
 
         let deferred = self.inner.archive_leases.lock().unwrap().pending_count();
         let m = &self.inner.metrics;
         let retention_before = m.retention_before_ms.load(Ordering::Acquire);
+        let oldest = match m.oldest_eligible_hot_ms.load(Ordering::Relaxed) {
+            i64::MAX => "NaN".to_owned(),
+            time => time.to_string(),
+        };
         let size_target = self.inner.quota.limit.unwrap_or(0);
         let disk_bytes = if self.inner.quota.limit.is_some() {
             self.inner.quota.measured.load(Ordering::Acquire)
@@ -640,6 +659,9 @@ impl Storage {
                 logbrook_storage_size_paused {size_paused}\n\
                 logbrook_storage_disk_reserved_bytes {reserved_disk}\n\
                 logbrook_storage_retention_before_ms {retention_before}\n\
+                logbrook_storage_oldest_eligible_hot_ms {oldest}\n\
+                logbrook_storage_archive_export_bytes_total {}\n\
+                logbrook_storage_archive_compaction_bytes_total {}\n\
                 logbrook_storage_queue_used {}\n\
                 logbrook_storage_reader_queue_used {}\n\
                 logbrook_storage_readers_busy {}\n\
@@ -656,8 +678,10 @@ impl Storage {
                 logbrook_storage_database_bytes {db}\n\
                 logbrook_storage_wal_bytes {wal}\n\
                 logbrook_storage_temp_bytes {temp_bytes}\n",
+            m.archive_export_bytes.load(Ordering::Relaxed),
+            m.archive_compaction_bytes.load(Ordering::Relaxed),
             self.inner.writer.max_capacity() - self.inner.writer.capacity(),
-            self.inner.readers[0].max_capacity() - self.inner.readers[0].capacity(),
+            self.inner.reader_queue.max_capacity() - self.inner.reader_queue.capacity(),
             m.busy_readers.load(Ordering::Relaxed),
             m.timeouts.load(Ordering::Relaxed),
             m.maintenance_failures.load(Ordering::Relaxed),
@@ -899,6 +923,14 @@ impl Storage {
         }
     }
 
+    /// Encodes the HTTP page once on the reader worker, within the query budget.
+    pub(crate) async fn search_json(&self, q: Query) -> Result<Vec<u8>> {
+        match self.query(q, Operation::SearchJson).await? {
+            Answer::SearchJson(bytes) => Ok(bytes),
+            _ => unreachable!("query answer matches its operation"),
+        }
+    }
+
     /// Counts the events matching `q`.
     ///
     /// # Errors
@@ -929,11 +961,30 @@ impl Storage {
     /// Fails for invalid queries or bucket intervals, unavailable storage, query
     /// deadlines, integrity failures, or results that exceed the configured byte budget.
     pub async fn histogram(&self, q: Query, interval_ms: i64) -> Result<Vec<HistogramBucket>> {
+        self.histogram_with_errors(q, interval_ms, false).await
+    }
+
+    /// Optionally counts errors alongside totals in the same filtered snapshot.
+    pub(crate) async fn histogram_with_errors(
+        &self,
+        q: Query,
+        interval_ms: i64,
+        include_errors: bool,
+    ) -> Result<Vec<HistogramBucket>> {
         if interval_ms <= 0 {
             return Err(Error::invalid("interval must be positive"));
         }
 
-        match self.query(q, Operation::Histogram(interval_ms)).await? {
+        match self
+            .query(
+                q,
+                Operation::Histogram {
+                    interval_ms,
+                    include_errors,
+                },
+            )
+            .await?
+        {
             Answer::Histogram(v) => Ok(v),
             _ => unreachable!("query answer matches its operation"),
         }
@@ -945,6 +996,10 @@ impl Storage {
     /// Fails if storage or its maintenance queue is unavailable, the operation exceeds
     /// its deadline or disk budget, or archive export or publication fails.
     pub async fn archive(&self, before: i64) -> Result<usize> {
+        Ok(self.archive_batch(before).await?.rows)
+    }
+
+    pub(crate) async fn archive_batch(&self, before: i64) -> Result<maintenance::ArchiveBatch> {
         if !self.is_ready() {
             return Err(storage_unavailable());
         }
@@ -981,6 +1036,10 @@ impl Storage {
     /// Fails if storage or its maintenance queue is unavailable, the operation exceeds
     /// its deadline or disk budget, or archive validation or publication fails.
     pub async fn compact(&self) -> Result<usize> {
+        self.compact_partitions(None).await
+    }
+
+    pub(crate) async fn compact_partitions(&self, archive_before: Option<i64>) -> Result<usize> {
         if !self.is_ready() {
             return Err(storage_unavailable());
         }
@@ -988,7 +1047,7 @@ impl Storage {
         let (tx, rx) = oneshot::channel();
         self.inner
             .maintenance
-            .try_send(Maintenance::Compact(tx))
+            .try_send(Maintenance::Compact(archive_before, tx))
             .map_err(queue_error)?;
         rx.await.map_err(db_error)?
     }
@@ -1046,7 +1105,7 @@ impl Storage {
         self.inner.maintenance_cancel.store(true, Ordering::Release);
         (self.inner.maintenance_interrupt)();
 
-        for interrupt in &self.inner.interrupts {
+        for interrupt in self.inner.interrupts.iter() {
             interrupt(u64::MAX);
         }
 
@@ -1056,7 +1115,7 @@ impl Storage {
         }
 
         // Reader stop replies are sent only after their last transaction has completed.
-        for interrupt in &self.inner.interrupts {
+        for interrupt in self.inner.interrupts.iter() {
             interrupt(u64::MAX);
         }
 
@@ -1097,9 +1156,11 @@ impl Storage {
     /// Stops every reader, waiting for each stop reply. Returns the last failure, if any.
     async fn stop_readers(&self) -> Option<Error> {
         let mut failure = None;
-        for reader in &self.inner.readers {
+        for _ in 0..self.inner.reader_count {
             let (tx, stopped) = oneshot::channel();
-            if reader
+            if self
+                .inner
+                .reader_queue
                 .send(Read {
                     id: 0,
                     query: None,

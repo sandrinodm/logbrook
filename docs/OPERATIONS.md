@@ -56,7 +56,13 @@ The raw and decoded budgets limit memory held by HTTP request bodies. A request 
 | `504` | Query deadline; the reader worker stays busy until DuckDB stops the query |
 | `507` | The index has reached its disk target |
 
-Retention is by event time. Live ingestion rejects events older than the retention window or more than `max_future_skew_ms` (default five minutes) in the future, and rechecks the stored expiry cutoff at commit. Offline imports accept historical timestamps, so configure retention to cover imported data before serving it. Expired events disappear from queries immediately, but an archive file is deleted only when every event in it has expired; partly expired files aren't rewritten. Compaction merges small files in the same event-time partition.
+Retention is by event time. Live ingestion rejects events older than the retention window or more than `max_future_skew_ms` (default five minutes) in the future, and rechecks the stored expiry cutoff at commit. Offline imports accept historical timestamps, so configure retention to cover imported data before serving it. Expired events disappear from queries immediately, but an archive file is deleted only when every event in it has expired. Under disk pressure, maintenance advances the cutoff just past the earliest archive end time. Files ending together expire together. It waits for pinned files to be released and remeasures usage before advancing again. Overlapping archives retain their later events.
+
+Each maintenance pass exports up to four batches, starting with the oldest eligible time partition. It yields between batches and continues after a short batch if another partition may have eligible rows. The defaults are 100,000 rows per batch and one hour per partition. Each batch has its own deadline and disk reservation.
+
+Background compaction first looks across partitions for a full group of similarly sized files. Each group contains 16 files or `storage.compact_max_files`, whichever is smaller, all in the same partition and with the largest at most twice the size of the smallest. This lets a full group take priority over a late arrival in an older partition.
+
+If no full group fits, compaction considers smaller groups in partitions that the archive cutoff and eligible hot rows have moved past. It merges small files together and includes a larger file only when the smaller inputs total at least a quarter of its size. This avoids rewriting a large archive for each late arrival. A quiet partition can keep several files until more rows arrive or you run explicit compaction, which starts with the oldest eligible partition and skips the size ratio. All merges respect the configured file and byte limits. With promoted attributes enabled, a lone legacy file can still be rewritten to add the new columns.
 
 Set inherited defaults at the top level and per-index overrides in `[indexes.<name>]`:
 
@@ -98,6 +104,10 @@ An authenticated `POST /indexes/payments/logs/ingest` creates the index if it's 
 DuckDB query progress is exported as `logbrook_storage_query_progress_available`, `_fraction` (0 to 1), `_rows_processed` and `_rows_total`, with a `role` label (`reader` or `maintenance`) and a `worker` label per connection. When a connection is idle or DuckDB can't estimate a query, `_available` is 0 and the other gauges are NaN. The estimates don't affect cancellation or deadlines.
 
 `logbrook_ingested_events_total` counts events committed across all indexes since the process started. Deleting an index or expiring events doesn't lower it, and a restart resets it to zero without recounting stored events.
+
+At the start of background compaction, `logbrook_storage_oldest_eligible_hot_ms` records the oldest event still awaiting archival in Unix milliseconds. It reports NaN before the first sample and when the backlog is empty. To measure bytes rewritten per byte exported, divide the increase in `logbrook_storage_archive_compaction_bytes_total` by the increase in `logbrook_storage_archive_export_bytes_total` over the same period with nonzero exports. Both count published Parquet bytes.
+
+Monitor `logbrook_storage_archive_files`, `logbrook_storage_deferred_unlinks`, query latency and peak `logbrook_storage_temp_bytes` alongside that ratio. The temporary space gauge samples DuckDB spill files and staged archive output at scrape time. Brief spikes between scrapes may be higher.
 
 Policy changes apply on restart. Maintenance runs once at startup and then at the configured interval, so a shorter retention can expire existing events on that first pass. The stored expiry cutoff only moves forward: raising retention never brings back expired events, and live ingestion keeps rejecting timestamps before the cutoff. Queries use the committed cutoff, exported as `logbrook_storage_retention_before_ms`, rather than the wall clock.
 

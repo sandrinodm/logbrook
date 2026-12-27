@@ -193,7 +193,7 @@ export default defineConfig(({ mode }) => ({
           plugins: ['./src/server/startup.server.ts'],
           // Nitro imports polyfills before its Node server reads `HOST`, which is the only place
           // to give the server a loopback default: the runtime has no host option.
-          unenv: { polyfill: ['./src/server/default-host.server.ts'] },
+          polyfills: ['./src/server/default-host.server.ts'],
         }),
         tailwindcss(),
         tanstackStart({

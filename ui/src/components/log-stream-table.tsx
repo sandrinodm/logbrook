@@ -1,7 +1,15 @@
 import type { KeyboardEvent, ReactNode } from 'react';
 
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { memo, useDeferredValue, useEffect, useEffectEvent, useRef } from 'react';
+import {
+  memo,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+} from 'react';
 
 import type { TimeZoneMode } from '@/lib/explorer/format';
 import type { LogEvent, SearchResult } from '@/lib/logbrook/types';
@@ -225,7 +233,12 @@ export function LogStreamTable(props: LogStreamTableProps) {
   const { pages, wrap, density, columns, zone } = props;
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pendingMove = useRef<PendingMove | null>(null);
-  const offsets = pageOffsets(pages);
+  // Changing getItemKey invalidates the virtualizer's measurements for every row.
+  const offsets = useMemo(() => pageOffsets(pages), [pages]);
+  const getItemKey = useCallback(
+    (row: number) => eventAt(pages, offsets, row)?.id ?? row,
+    [pages, offsets],
+  );
   const count = totalRows(offsets);
   const rowHeight = ROW_HEIGHT_PX[density];
   const highlight = useDeferredValue(props.highlight);
@@ -237,7 +250,7 @@ export function LogStreamTable(props: LogStreamTableProps) {
     getScrollElement: () => scrollRef.current,
     estimateSize: () => (wrap ? rowHeight * 2 : rowHeight),
     overscan: OVERSCAN_ROWS,
-    getItemKey: (row) => eventAt(pages, offsets, row)?.id ?? row,
+    getItemKey,
     useScrollendEvent: true,
   });
   const items = virtualizer.getVirtualItems();

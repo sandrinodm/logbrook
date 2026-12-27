@@ -3,7 +3,7 @@ use super::{
     Metrics, Result, WorkerHealth,
     archive::{
         self, ArchiveWork, CompactionRequest, ExportRequest, compact_export, expired_id,
-        export_bounded,
+        export_bounded, oldest_eligible_hot,
     },
     db_error,
     interrupt::{ConnectionOwner, spawn_deadline_watchdog},
@@ -43,9 +43,14 @@ pub(super) struct Published {
     pub(super) lower: i64,
 }
 
+pub(crate) struct ArchiveBatch {
+    pub(crate) rows: usize,
+    pub(crate) may_have_more: bool,
+}
+
 pub(super) enum Maintenance {
-    Archive(i64, oneshot::Sender<Result<usize>>),
-    Compact(oneshot::Sender<Result<usize>>),
+    Archive(i64, oneshot::Sender<Result<ArchiveBatch>>),
+    Compact(Option<i64>, oneshot::Sender<Result<usize>>),
     EnforceSize(oneshot::Sender<Result<usize>>),
     Retain(i64, oneshot::Sender<Result<usize>>),
     Stop(oneshot::Sender<()>),
@@ -145,13 +150,14 @@ pub(super) fn maintenance_outcome<T>(result: &Result<T>, metrics: &Metrics, read
     }
 }
 
-fn finish_archive_publication(
+fn finish_archive_publication<T>(
     exported: Result<Option<Published>>,
     writer: &mpsc::Sender<Write>,
     budget: &MaintenanceBudget,
     metrics: &Metrics,
     ready: &AtomicBool,
-    reply: oneshot::Sender<Result<usize>>,
+    reply: oneshot::Sender<Result<T>>,
+    on_success: impl FnOnce(usize) -> T,
 ) {
     // Keep cleanup ownership on maintenance until the reply is sent. Writer
     // errors must not unlink output while holding the snapshot gate.
@@ -170,7 +176,7 @@ fn finish_archive_publication(
         Err(error) => Err(budget.error(error)),
     };
     maintenance_outcome(&result, metrics, ready);
-    let _ = reply.send(result);
+    let _ = reply.send(result.map(on_success));
 }
 
 pub(super) fn maintenance_send(
@@ -282,8 +288,10 @@ impl Maintainer {
                 rx.close();
                 while let Some(queued) = rx.blocking_recv() {
                     match queued {
-                        Maintenance::Archive(_, reply)
-                        | Maintenance::Compact(reply)
+                        Maintenance::Archive(_, reply) => {
+                            let _ = reply.send(Err(storage_unavailable()));
+                        }
+                        Maintenance::Compact(_, reply)
                         | Maintenance::EnforceSize(reply)
                         | Maintenance::Retain(_, reply) => {
                             let _ = reply.send(Err(storage_unavailable()));
@@ -317,13 +325,15 @@ impl Maintainer {
         *self.deadline.lock().unwrap() = Some(deadline);
 
         cleanup_archives(&self.gate, &self.archives);
-        let _ = self.disk.audit();
+        let measured = self.disk.audit();
 
         match command {
             Maintenance::Archive(before, reply) => self.run_archive(conn, before, &budget, reply),
-            Maintenance::EnforceSize(reply) => self.run_enforce_size(conn, &budget, reply),
+            Maintenance::EnforceSize(reply) => {
+                self.run_enforce_size(conn, &budget, measured, reply)
+            }
             Maintenance::Retain(before, reply) => self.run_retain(conn, before, &budget, reply),
-            Maintenance::Compact(reply) => self.run_compact(conn, &budget, reply),
+            Maintenance::Compact(before, reply) => self.run_compact(conn, before, &budget, reply),
             Maintenance::Stop(_) => unreachable!("stop is handled by the maintenance loop"),
         }
 
@@ -340,7 +350,7 @@ impl Maintainer {
         conn: &mut Connection,
         before: i64,
         budget: &MaintenanceBudget,
-        reply: oneshot::Sender<Result<usize>>,
+        reply: oneshot::Sender<Result<ArchiveBatch>>,
     ) {
         let result = export_bounded(
             conn,
@@ -352,6 +362,9 @@ impl Maintainer {
                 work: self.work(budget.deadline),
             },
         );
+        // A short batch exhausts its partition in this snapshot. If its upper
+        // bound reached the requested cutoff, another export would be empty.
+        let earlier_partition = matches!(&result, Ok(Some(file)) if file.before < before);
         finish_archive_publication(
             result,
             &self.publication,
@@ -359,6 +372,10 @@ impl Maintainer {
             &self.metrics,
             &self.ready,
             reply,
+            |rows| ArchiveBatch {
+                rows,
+                may_have_more: rows == self.export_rows || earlier_partition,
+            },
         );
     }
 
@@ -367,6 +384,7 @@ impl Maintainer {
         &self,
         conn: &mut Connection,
         budget: &MaintenanceBudget,
+        measured: Result<u64>,
         reply: oneshot::Sender<Result<usize>>,
     ) {
         let result = quota::enforce_size(
@@ -374,6 +392,7 @@ impl Maintainer {
             &self.archives,
             &self.disk,
             &self.publication,
+            measured,
             quota::SizeWork {
                 gate: &self.gate,
                 rows: self.export_rows,
@@ -413,19 +432,34 @@ impl Maintainer {
     fn run_compact(
         &self,
         conn: &mut Connection,
+        archive_before: Option<i64>,
         budget: &MaintenanceBudget,
         reply: oneshot::Sender<Result<usize>>,
     ) {
-        let result = compact_export(
-            conn,
-            CompactionRequest {
-                dir: &self.archives,
-                max_files: self.compact_files,
-                max_bytes: self.compact_bytes,
-                partition_ms: self.partition_ms,
-                work: self.work(budget.deadline),
-            },
-        );
+        // A burst can leave eligible rows even in an older partition. Treat it
+        // as filling until exports have caught up, then finish the small groups.
+        let boundary = archive_before
+            .map(|before| {
+                let oldest = oldest_eligible_hot(conn, before)?;
+                self.metrics
+                    .oldest_eligible_hot_ms
+                    .store(oldest.unwrap_or(i64::MAX), Ordering::Relaxed);
+                Ok(oldest.unwrap_or(before))
+            })
+            .transpose();
+        let result = boundary.and_then(|finish_before| {
+            compact_export(
+                conn,
+                CompactionRequest {
+                    dir: &self.archives,
+                    max_files: self.compact_files,
+                    max_bytes: self.compact_bytes,
+                    partition_ms: self.partition_ms,
+                    finish_before,
+                    work: self.work(budget.deadline),
+                },
+            )
+        });
         finish_archive_publication(
             result,
             &self.publication,
@@ -433,6 +467,7 @@ impl Maintainer {
             &self.metrics,
             &self.ready,
             reply,
+            std::convert::identity,
         );
     }
 

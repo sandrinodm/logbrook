@@ -79,6 +79,24 @@ describe('createLogbrookClient', () => {
     await client.getHistogram('a', { from: 1, to: 2, intervalMs: 1000 });
 
     expect(seen[0]?.url).toContain('interval_ms=1000');
+    expect(seen[0]?.url).not.toContain('include_errors');
+  });
+
+  it('opts into error counts without changing the level filter', async () => {
+    const buckets = [{ time: 1, count: 2, error_count: 2 }];
+    const { client, seen } = setup(() => Response.json({ buckets }));
+
+    const result = await client.getHistogram('a', {
+      from: 1,
+      to: 2,
+      minLevel: 60,
+      includeErrors: true,
+    });
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.url).toContain('min_level=60');
+    expect(seen[0]?.url).toContain('include_errors=true');
+    expect(result.buckets).toEqual(buckets);
   });
 
   it('throws a LogbrookError with status and Retry-After for failures', async () => {

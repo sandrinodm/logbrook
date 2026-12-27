@@ -875,6 +875,16 @@
             }
           },
           {
+            "name": "include_errors",
+            "in": "query",
+            "required": false,
+            "description": "Include the count of matching events with level >= 50 in each bucket, using the same snapshot and filters.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
             "name": "filter",
             "in": "query",
             "required": false,
@@ -1444,7 +1454,7 @@
           "Default index"
         ],
         "summary": "Tail the default index",
-        "description": "Streams events as Server-Sent Events, in ingestion order. Without `Last-Event-ID` the stream starts after the newest committed event; with it, retained events after that ID are replayed first.\n\n`log` frames carry one event. A `cursor` frame means the stream has caught up. `gap` and `error` frames end the stream; after a `gap`, search the retained history before you reconnect.\n\nFrame IDs are opaque resume tokens bound to the route and filters. They aren't interchangeable with `next_cursor` values or event `id`s.",
+        "description": "Streams events as Server-Sent Events, in ingestion order. Without `Last-Event-ID` the stream starts after the newest committed event. With it, retained events after that ID are replayed first. A full reader queue returns `429` before the stream opens. An open stream retries from its last resume point when the queue is full.\n\n`log` frames carry one event. A `cursor` frame means the stream has caught up. `gap` and `error` frames end the stream. After a `gap`, search the retained history before you reconnect.\n\nFrame IDs are opaque resume tokens bound to the route and filters. They aren't interchangeable with `next_cursor` values or event `id`s.",
         "security": [
           {
             "bearerAuth": []
@@ -2534,6 +2544,16 @@
             }
           },
           {
+            "name": "include_errors",
+            "in": "query",
+            "required": false,
+            "description": "Include the count of matching events with level >= 50 in each bucket, using the same snapshot and filters.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
             "name": "filter",
             "in": "query",
             "required": false,
@@ -2911,7 +2931,7 @@
           "Logs"
         ],
         "summary": "Tail an index",
-        "description": "Streams events as Server-Sent Events, in ingestion order. Without `Last-Event-ID` the stream starts after the newest committed event; with it, retained events after that ID are replayed first.\n\n`log` frames carry one event. A `cursor` frame means the stream has caught up. `gap` and `error` frames end the stream; after a `gap`, search the retained history before you reconnect.\n\nFrame IDs are opaque resume tokens bound to the route and filters. They aren't interchangeable with `next_cursor` values or event `id`s.",
+        "description": "Streams events as Server-Sent Events, in ingestion order. Without `Last-Event-ID` the stream starts after the newest committed event. With it, retained events after that ID are replayed first. A full reader queue returns `429` before the stream opens. An open stream retries from its last resume point when the queue is full.\n\n`log` frames carry one event. A `cursor` frame means the stream has caught up. `gap` and `error` frames end the stream. After a `gap`, search the retained history before you reconnect.\n\nFrame IDs are opaque resume tokens bound to the route and filters. They aren't interchangeable with `next_cursor` values or event `id`s.",
         "security": [
           {
             "bearerAuth": []
@@ -3557,6 +3577,11 @@
           "count": {
             "type": "integer",
             "minimum": 0
+          },
+          "error_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Matching events with level >= 50. Present only with include_errors=true, including zero."
           }
         }
       },

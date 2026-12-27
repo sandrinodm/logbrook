@@ -116,6 +116,52 @@ fn progress_metrics_observe_active_native_work_and_clear_after_completion() {
 }
 
 #[tokio::test]
+async fn archive_retry_hint_distinguishes_a_partition_boundary_from_the_cutoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Storage::open(StorageConfig {
+        data_dir: dir.path().to_owned(),
+        archive_batch_rows: 10,
+        archive_partition_ms: 1000,
+        ..StorageConfig::default()
+    })
+    .unwrap();
+    let rows = [10, 1010, 1200].map(|event_time| NormalizedEvent {
+        event_time,
+        ..event()
+    });
+    db.append("test".into(), rows.into()).await.unwrap();
+
+    for (count, retry) in [(1, true), (1, false), (0, false)] {
+        let batch = db.archive_batch(1200).await.unwrap();
+        assert_eq!((batch.rows, batch.may_have_more), (count, retry));
+    }
+    assert_eq!(db.archive(1201).await.unwrap(), 1);
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn temporary_space_includes_staged_archives_until_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Storage::open(StorageConfig {
+        data_dir: dir.path().to_owned(),
+        ..StorageConfig::default()
+    })
+    .unwrap();
+    let staged = dir.path().join("archives/output.tmp");
+    std::fs::write(&staged, b"staged").unwrap();
+    std::fs::write(dir.path().join("temp/spill"), b"spill").unwrap();
+
+    let metrics = db.metrics_prometheus();
+    assert!(metrics.contains("logbrook_storage_temp_bytes 11\n"));
+    assert!(metrics.contains("logbrook_storage_archive_bytes 0\n"));
+    std::fs::rename(&staged, staged.with_extension("parquet")).unwrap();
+    let metrics = db.metrics_prometheus();
+    assert!(metrics.contains("logbrook_storage_temp_bytes 5\n"));
+    assert!(metrics.contains("logbrook_storage_archive_bytes 6\n"));
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn progress_metrics_mark_idle_and_closed_connections_unavailable() {
     let dir = tempfile::tempdir().unwrap();
     let db = Storage::open(StorageConfig {
@@ -1409,7 +1455,8 @@ async fn idle_reader_takes_shared_queue_while_other_reader_is_busy() {
     let (reply, mut reply_rx) = oneshot::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
     let id = db.inner.next.fetch_add(1, Ordering::Relaxed);
-    db.inner.readers[0]
+    db.inner
+        .reader_queue
         .try_send(Read {
             id,
             query: Some(q.clone()),
@@ -1431,7 +1478,7 @@ async fn idle_reader_takes_shared_queue_while_other_reader_is_busy() {
         .unwrap();
 
     cancelled.store(true, Ordering::Release);
-    for interrupt in &db.inner.interrupts {
+    for interrupt in db.inner.interrupts.iter() {
         interrupt(id);
     }
 
@@ -1466,7 +1513,7 @@ async fn idle_reader_takes_shared_queue_while_other_reader_is_busy() {
 }
 
 #[tokio::test]
-async fn size_retention_respects_reader_epochs_then_resumes_admission() {
+async fn size_retention_uses_earliest_end_across_overlaps_and_pinned_retries() {
     let dir = tempfile::tempdir().unwrap();
     let base = StorageConfig {
         data_dir: dir.path().to_owned(),
@@ -1475,12 +1522,14 @@ async fn size_retention_respects_reader_epochs_then_resumes_admission() {
     let seed = Storage::open(base.clone()).unwrap();
     let mut random = 1u64;
 
-    for time in [10, 20, 30] {
+    // The earliest start belongs to the newest archive. Both shorter
+    // archives share an end time and must expire at the same cutoff.
+    for (first, last) in [(10, 50), (12, 20), (13, 20)] {
         let mut events = Vec::new();
 
-        for _ in 0..100 {
+        for i in 0..100 {
             let mut item = event();
-            item.event_time = time;
+            item.event_time = if i < 50 { first } else { last };
             let mut message = String::new();
 
             for _ in 0..1024 {
@@ -1495,9 +1544,12 @@ async fn size_retention_respects_reader_epochs_then_resumes_admission() {
         }
 
         seed.append("a".into(), events).await.unwrap();
-        seed.archive(time + 1).await.unwrap();
+        seed.archive(last + 1).await.unwrap();
     }
 
+    let mut hot = event();
+    hot.event_time = 30;
+    seed.append("a".into(), vec![hot]).await.unwrap();
     seed.shutdown().await.unwrap();
 
     let total = quota::footprint(dir.path()).unwrap().total();
@@ -1511,7 +1563,7 @@ async fn size_retention_respects_reader_epochs_then_resumes_admission() {
 
     let db = Storage::open(StorageConfig {
         max_size_bytes: Some(target),
-        ..base
+        ..base.clone()
     })
     .unwrap();
     let lease = db
@@ -1541,6 +1593,16 @@ async fn size_retention_respects_reader_epochs_then_resumes_admission() {
         .count();
     assert_eq!(files_before, 3);
 
+    assert_eq!(
+        db.enforce_size_limit().await.unwrap_err().kind,
+        ErrorKind::SizeLimit
+    );
+    assert_eq!(
+        db.inner.metrics.retention_before_ms.load(Ordering::Acquire),
+        21
+    );
+    assert_eq!(db.inner.archive_leases.lock().unwrap().pending_count(), 2);
+
     drop(lease);
     db.enforce_size_limit().await.unwrap();
 
@@ -1548,7 +1610,7 @@ async fn size_retention_respects_reader_epochs_then_resumes_admission() {
         std::fs::read_dir(dir.path().join("archives"))
             .unwrap()
             .count(),
-        2
+        1
     );
     assert!(quota::footprint(dir.path()).unwrap().total() < target);
 
@@ -1556,19 +1618,35 @@ async fn size_retention_respects_reader_epochs_then_resumes_admission() {
     fresh.event_time = 40;
 
     assert_eq!(db.append("a".into(), vec![fresh]).await.unwrap(), 1);
-    assert_eq!(
-        db.count(Query {
-            from: 0,
-            to: 100,
-            limit: 1000,
-            ..Query::default()
-        })
-        .await
-        .unwrap(),
-        201
-    );
-
+    let q = Query {
+        from: 0,
+        to: 100,
+        limit: 1000,
+        ..Query::default()
+    };
+    assert_eq!(db.count(q.clone()).await.unwrap(), 52);
     db.shutdown().await.unwrap();
+    let reopened = Storage::open(base).unwrap();
+    reopened.retain(11).await.unwrap();
+    assert_eq!(
+        reopened
+            .inner
+            .metrics
+            .retention_before_ms
+            .load(Ordering::Acquire),
+        21
+    );
+    let page = reopened.search(q).await.unwrap();
+    assert_eq!(page.events.len(), 52);
+    assert!(page.events.iter().any(|event| event.event_time == 30));
+    assert_eq!(
+        page.events
+            .iter()
+            .filter(|event| event.event_time == 50)
+            .count(),
+        50
+    );
+    reopened.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1786,6 +1864,125 @@ fn newer_readers_do_not_pin_retired_generation_files() {
     drop(newer);
 }
 
+#[tokio::test]
+async fn established_tail_retries_a_full_reader_queue_at_the_last_checkpoint() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut config = crate::config::Config::default();
+    config.storage.data_dir = root.path().to_owned();
+    config.storage.queue_capacity = 1;
+    config.storage.reader_threads = 1;
+    config.tail_poll_ms = 30_000;
+    config
+        .read_tokens
+        .insert("synthetic-reader-token".into(), vec![]);
+    let db = Storage::open(config.storage.clone()).unwrap();
+    db.append("source".into(), vec![event()]).await.unwrap();
+    let app = crate::http::router(db.clone(), config);
+    let connect = || {
+        app.clone().oneshot(
+            Request::builder()
+                .uri("/logs/tail")
+                .header("authorization", "Bearer synthetic-reader-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let mut body = connect().await.unwrap().into_body();
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(first.starts_with(b"event: cursor"));
+
+    // Reserve the only queue slot without relying on a slow SQL statement.
+    let held = db.inner.reader_queue.reserve().await.unwrap();
+    assert_eq!(
+        connect().await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    db.append("source".into(), vec![event()]).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), body.frame())
+            .await
+            .is_err()
+    );
+    drop(held);
+    for expected in ["event: log", "event: cursor"] {
+        let frame = tokio::time::timeout(Duration::from_secs(3), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        let frame = std::str::from_utf8(&frame).unwrap();
+        assert!(frame.starts_with(expected), "{frame}");
+        if expected == "event: log" {
+            assert!(frame.contains(r#""id":"2""#));
+        }
+    }
+    drop(body);
+    db.shutdown().await.unwrap();
+}
+
+#[test]
+fn caught_up_tail_validates_retention_without_loading_a_dataset() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = database(&dir.path().join("events.duckdb"));
+    append(&mut conn, "a", &[event()]).unwrap();
+    // Any attempt to select archives will now fail.
+    conn.execute_batch("DROP TABLE archives").unwrap();
+    let gate = Arc::new(Mutex::new(ArchiveLeases::default()));
+    let cancelled = AtomicBool::new(false);
+    let q = Query {
+        from: 0,
+        to: 100,
+        limit: 10,
+        ..Query::default()
+    };
+    let read = |conn: &mut Connection, after, max_bytes| {
+        query::run_query(
+            conn,
+            dir.path(),
+            &q,
+            Operation::Tail(Some(after)),
+            max_bytes,
+            &gate,
+            query::QueryDeadline {
+                cancelled: &cancelled,
+                at: Instant::now() + Duration::from_secs(10),
+            },
+        )
+    };
+    let token = crate::query_cursor::encode_tail(&q, 1).unwrap();
+    let Answer::Search(page) = read(&mut conn, 1, token.len() + 36).unwrap() else {
+        panic!()
+    };
+    assert!(page.events.is_empty());
+    assert_eq!(page.next_cursor.as_ref(), Some(&token));
+    assert!(matches!(
+        read(&mut conn, 1, token.len() + 35),
+        Err(Error {
+            kind: ErrorKind::TooLarge,
+            ..
+        })
+    ));
+    assert!(read(&mut conn, 2, usize::MAX).is_err());
+    conn.execute_batch("UPDATE retention_state SET expired_through=1")
+        .unwrap();
+    assert!(matches!(
+        read(&mut conn, 0, usize::MAX),
+        Err(Error {
+            kind: ErrorKind::CursorExpired,
+            ..
+        })
+    ));
+}
+
 #[test]
 fn initial_tail_checkpoint_skips_archive_files_but_replay_checks_integrity() {
     let dir = tempfile::tempdir().unwrap();
@@ -1879,6 +2076,104 @@ fn initial_tail_checkpoint_skips_archive_files_but_replay_checks_integrity() {
             })
         ));
     }
+}
+
+#[tokio::test]
+async fn read_budgets_match_public_json_including_separators_and_cursors() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Storage::open(StorageConfig {
+        data_dir: dir.path().to_owned(),
+        ..StorageConfig::default()
+    })
+    .unwrap();
+    let mut row = event();
+    row.message = "quote \" newline\n and unicode λ".into();
+    row.attributes = serde_json::json!({"escaped": ["\u{0}", "\\"]});
+    let mut another = row.clone();
+    another.level = 50;
+    another.event_time += 10;
+    db.append("a".into(), vec![row.clone(), another, row])
+        .await
+        .unwrap();
+    let mut query = Query {
+        from: 0,
+        to: 100,
+        limit: 2,
+        cursor_scope: crate::query_cursor::CursorScope::Named("example".into()),
+        ..Query::default()
+    };
+    for expected_rows in [2, 1, 0] {
+        let page = db.search(query.clone()).await.unwrap();
+        assert_eq!(page.events.len(), expected_rows);
+        assert_eq!(page.next_cursor.is_some(), expected_rows == 2);
+        let expected = serde_json::to_vec(&page).unwrap();
+        for operation in [Operation::Search, Operation::SearchJson] {
+            assert!(matches!(
+                db.query_bounded(query.clone(), operation, Some(expected.len() - 1))
+                    .await,
+                Err(Error {
+                    kind: ErrorKind::TooLarge,
+                    ..
+                })
+            ));
+        }
+        let answer = db
+            .query_bounded(query.clone(), Operation::SearchJson, Some(expected.len()))
+            .await
+            .unwrap();
+        let Answer::SearchJson(body) = answer else {
+            panic!("expected encoded response")
+        };
+        assert_eq!(body, expected);
+        if let Some(cursor) = page.next_cursor {
+            query.cursor = Some(cursor);
+        } else {
+            query.cursor = None;
+            query.from = 99;
+        }
+    }
+
+    query.from = 0;
+    let histogram = || Operation::Histogram {
+        interval_ms: 10,
+        include_errors: true,
+    };
+    let buckets = db
+        .histogram_with_errors(query.clone(), 10, true)
+        .await
+        .unwrap();
+    let facets = db.facets(query.clone()).await.unwrap();
+    for (operation, exact, retry) in [
+        (
+            histogram(),
+            serde_json::json!({"buckets": buckets}),
+            histogram(),
+        ),
+        (
+            Operation::Facets,
+            serde_json::json!(facets),
+            Operation::Facets,
+        ),
+        (
+            Operation::Count,
+            serde_json::json!({"count": 3}),
+            Operation::Count,
+        ),
+    ] {
+        let size = serde_json::to_vec(&exact).unwrap().len();
+        assert!(matches!(
+            db.query_bounded(query.clone(), operation, Some(size - 1))
+                .await,
+            Err(Error {
+                kind: ErrorKind::TooLarge,
+                ..
+            })
+        ));
+        db.query_bounded(query.clone(), retry, Some(size))
+            .await
+            .unwrap();
+    }
+    db.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -2227,7 +2522,8 @@ async fn timed_out_query_releases_reader_only_after_native_completion() {
     let (reply, reply_rx) = oneshot::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
     let id = db.inner.next.fetch_add(1, Ordering::Relaxed);
-    db.inner.readers[0]
+    db.inner
+        .reader_queue
         .try_send(Read {
             id,
             query: Some(q.clone()),
@@ -2275,7 +2571,7 @@ async fn timed_out_query_releases_reader_only_after_native_completion() {
     let recovery_db = db.clone();
     let recovery_q = q.clone();
     let recovery = tokio::spawn(async move { recovery_db.count(recovery_q).await });
-    let reader = &db.inner.readers[0];
+    let reader = &db.inner.reader_queue;
     tokio::time::timeout(Duration::from_secs(30), async {
         while reader.capacity() == reader.max_capacity() {
             tokio::task::yield_now().await;

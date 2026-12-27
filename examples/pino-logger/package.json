@@ -19,9 +19,9 @@
   },
   "license": "MIT",
   "devDependencies": {
-    "prettier": "3.9.10"
+    "prettier": "3.10.3"
   },
   "overrides": {
-    "thread-stream": "4.2.0"
+    "thread-stream": "4.2.1"
   }
 }

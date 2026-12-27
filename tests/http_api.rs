@@ -386,6 +386,53 @@ async fn tail_resumes_by_ingestion_id_and_limits_subscribers() {
 }
 
 #[tokio::test]
+async fn tail_resumes_after_the_last_delivered_frame_of_a_partial_page() {
+    use http_body_util::BodyExt;
+
+    let (_directory, storage, app) = setup_with(|config| config.max_page_size = 2);
+    let events = (1..=4)
+        .map(|id| json!({"time": id, "level": 30, "msg": "event"}))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            "/logs/ingest",
+            "producer-token-123456",
+            "application/json",
+            serde_json::to_string(&events).unwrap(),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let connect = |token: &str| {
+        app.clone().oneshot(
+            Request::builder()
+                .uri("/logs/tail")
+                .header("authorization", "Bearer reader-token-123456")
+                .header("last-event-id", token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let token = |id| tail_token(id, None, &["alpha"], json!({}));
+    let mut body = connect(&token(0)).await.unwrap().into_body();
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    drop(body);
+    let mut body = connect(frame_id(std::str::from_utf8(&first).unwrap()))
+        .await
+        .unwrap()
+        .into_body();
+    for id in 2..=4 {
+        let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(frame_id(std::str::from_utf8(&frame).unwrap()), token(id));
+    }
+    drop(body);
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn streamed_body_limit_and_decoded_admission_are_bounded() {
     let (_directory, storage, app) = setup_with(|config| {
         config.max_body_bytes = 256;
@@ -854,7 +901,7 @@ async fn checked_openapi_matches_endpoint_parameter_acceptance() {
         ("/logs", vec!["limit", "cursor"]),
         ("/logs/count", vec![]),
         ("/logs/facets", vec![]),
-        ("/logs/histogram", vec!["interval_ms"]),
+        ("/logs/histogram", vec!["interval_ms", "include_errors"]),
     ] {
         let names = spec["paths"][path]["get"]["parameters"]
             .as_array()
@@ -863,7 +910,7 @@ async fn checked_openapi_matches_endpoint_parameter_acceptance() {
             .map(|p| p["name"].as_str().unwrap())
             .collect::<Vec<_>>();
         assert!(names.contains(&"filter"));
-        for field in ["limit", "cursor", "interval_ms"] {
+        for field in ["limit", "cursor", "interval_ms", "include_errors"] {
             assert_eq!(names.contains(&field), extras.contains(&field));
 
             if !names.contains(&field) {
@@ -1238,6 +1285,76 @@ async fn filtered_tail_wakes_on_commit_and_detects_retention_during_stream() {
     );
     assert!(body.frame().await.is_none());
 
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn histogram_includes_filtered_errors_only_on_request() {
+    let (_directory, storage, app) = setup_with(|config| {
+        config.storage.promoted_string_keys = vec!["env".into()];
+    });
+    let ingest = |events: Value| {
+        call(
+            &app,
+            "POST",
+            "/logs/ingest",
+            "producer-token-123456",
+            "application/json",
+            events.to_string(),
+        )
+    };
+    assert_eq!(
+        ingest(json!([
+            {"time": 100, "level": 49, "msg": "warning", "env": "prod"},
+            {"time": 100, "level": 60, "msg": "excluded", "env": "test"},
+            {"time": 200, "level": 50, "msg": "error", "env": "prod"},
+            {"time": 250, "level": 30, "msg": "info", "env": "prod"}
+        ]))
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(storage.archive(300).await.unwrap(), 4);
+    // A hot row arrives after the other rows in this bucket have been archived.
+    assert_eq!(
+        ingest(json!([{"time": 210, "level": 60, "msg": "late", "env": "prod"}]))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let filter = encoded(r#"{"attributes":[{"key":"env","op":"eq","value":"prod"}]}"#);
+    for prefix in ["", "/indexes/default"] {
+        let path = format!("{prefix}/logs/histogram?from=0&to=400&interval_ms=100&filter={filter}");
+        let plain = json!({"buckets":[{"time":100,"count":1},{"time":200,"count":3}]});
+        for (parameters, expected) in [
+            ("", plain.clone()),
+            ("&include_errors=false", plain),
+            (
+                "&include_errors=true",
+                json!({"buckets":[
+                    {"time":100,"count":1,"error_count":0},
+                    {"time":200,"count":3,"error_count":2}
+                ]}),
+            ),
+            (
+                "&include_errors=true&min_level=60",
+                json!({"buckets":[
+                    {"time":200,"count":1,"error_count":1}
+                ]}),
+            ),
+        ] {
+            let response = call(
+                &app,
+                "GET",
+                &format!("{path}{parameters}"),
+                "reader-token-123456",
+                "application/json",
+                String::new(),
+            )
+            .await;
+            assert_eq!(response, (StatusCode::OK, expected));
+        }
+    }
     storage.shutdown().await.unwrap();
 }
 
@@ -3019,12 +3136,25 @@ async fn indexed_metrics_declare_storage_before_alphabetically_first_index() {
     for index in ["aaa", "default"] {
         for role in ["reader", "maintenance"] {
             let labels = format!("{{index=\"{index}\",role=\"{role}\",worker=\"0\"}}");
-            assert!(text.contains(&format!(
-                "logbrook_storage_query_progress_available{labels} 0\n"
-            )));
-            assert!(text.contains(&format!(
-                "logbrook_storage_query_progress_fraction{labels} NaN\n"
-            )));
+            let sample = |gauge: &str| {
+                let prefix = format!("logbrook_storage_query_progress_{gauge}{labels} ");
+                text.lines()
+                    .find_map(|line| line.strip_prefix(&prefix))
+                    .unwrap_or_else(|| panic!("missing {prefix}"))
+            };
+
+            // The first maintenance pass starts immediately and can overlap the scrape.
+            // No reader queries run in this test.
+            match (role, sample("available")) {
+                ("maintenance", "1") => {
+                    let fraction = sample("fraction").parse::<f64>().unwrap();
+                    assert!((0.0..=1.0).contains(&fraction));
+                }
+                (_, available) => {
+                    assert_eq!(available, "0");
+                    assert_eq!(sample("fraction"), "NaN");
+                }
+            }
         }
     }
 

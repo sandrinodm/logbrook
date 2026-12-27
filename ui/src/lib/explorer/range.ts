@@ -146,17 +146,22 @@ export function zeroFill(
   buckets: ReadonlyArray<HistogramBucket>,
   range: TimeRange,
   intervalMs: number,
-): ReadonlyArray<HistogramBucket> {
+): ReadonlyArray<Required<HistogramBucket>> {
   const slots = Math.max(0, Math.ceil((range.to - range.from) / intervalMs));
-  const counts = Array.from({ length: slots }, () => 0);
+  const filled = Array.from({ length: slots }, (_, slot) => ({
+    time: range.from + slot * intervalMs,
+    count: 0,
+    error_count: 0,
+  }));
   for (const bucket of buckets) {
-    const slot = Math.floor((bucket.time - range.from) / intervalMs);
-    if (slot >= 0 && slot < slots) {
-      counts[slot] = (counts[slot] ?? 0) + bucket.count;
+    const slot = filled[Math.floor((bucket.time - range.from) / intervalMs)];
+    if (slot !== undefined && bucket.time < range.to) {
+      slot.count += bucket.count;
+      slot.error_count += bucket.error_count ?? 0;
     }
   }
 
-  return counts.map((count, slot) => ({ time: range.from + slot * intervalMs, count }));
+  return filled;
 }
 
 /**

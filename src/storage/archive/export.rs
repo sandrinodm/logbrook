@@ -83,6 +83,18 @@ struct WindowStats {
     min_id: i64,
 }
 
+pub(in crate::storage) fn oldest_eligible_hot(
+    conn: &Connection,
+    before: i64,
+) -> Result<Option<i64>> {
+    conn.query_row(
+        "SELECT min(event_time) FROM events WHERE event_time < ?",
+        params![before],
+        |r| r.get(0),
+    )
+    .map_err(db_error)
+}
+
 /// Chooses the oldest partition before `before`, capped at `batch_rows` IDs. Returns `None` when
 /// no event is older than `before`.
 fn export_window(
@@ -98,14 +110,7 @@ fn export_window(
             |r| r.get(0),
         )
         .map_err(db_error)?;
-    let first: Option<i64> = conn
-        .query_row(
-            "SELECT min(event_time) FROM events WHERE event_time < ?",
-            params![before],
-            |r| r.get(0),
-        )
-        .map_err(db_error)?;
-    let Some(first) = first else {
+    let Some(first) = oldest_eligible_hot(conn, before)? else {
         return Ok(None);
     };
 

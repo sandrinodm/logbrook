@@ -8,7 +8,12 @@ import type { BffServer } from './support/bff-server.ts';
 import type { LogbrookServer } from './support/logbrook-server.ts';
 
 import { startBff } from './support/bff-server.ts';
-import { FIXTURE_EVENT_COUNT, FIXTURE_INDEX, ingestFixtures } from './support/fixtures.ts';
+import {
+  ERROR_EVERY,
+  FIXTURE_EVENT_COUNT,
+  FIXTURE_INDEX,
+  ingestFixtures,
+} from './support/fixtures.ts';
 import { teardown } from './support/helpers.ts';
 import { TOKENS, startLogbrook } from './support/logbrook-server.ts';
 import {
@@ -58,6 +63,33 @@ async function expectRowsLoaded(screen: Screen, text: string): Promise<void> {
 }
 
 describe('explorer in a browser', () => {
+  test('skips auto-refresh while the histogram is pending and resumes after it loads', async ({
+    browser,
+    screen,
+  }) => {
+    const release = Promise.withResolvers<void>();
+    await browser.route(/\/logs\/histogram\?/, async (route) => {
+      await release.promise;
+      await route.continue();
+    });
+
+    const at = Date.now();
+    try {
+      await openExplorer(browser, `index=${FIXTURE_INDEX}&at=${at}&refresh=5`);
+      await expectRowsLoaded(screen, '500 rows loaded');
+      // Hold the histogram through the first five-second tick.
+      await pause(5_300);
+      expect((await searchParams(browser)).get('at')).toBe(String(at));
+    } finally {
+      release.resolve();
+    }
+    await expect
+      .poll(async () => Number((await searchParams(browser)).get('at')), {
+        timeout: 10_000,
+      })
+      .toBeGreaterThan(at);
+  });
+
   test('shows the total from the histogram, and pages in more rows by scrolling', async ({
     browser,
     screen,
@@ -227,6 +259,48 @@ describe('explorer in a browser', () => {
       expect(to - from).toBeGreaterThan(0);
       // Two buckets after the first Shift+Left pair, so a multiple of the interval, narrower than the range.
       expect(to - from).toBeLessThan(60 * 60 * 1000);
+    });
+
+    test('aligns the previous histogram to each new range while both requests are pending', async ({
+      browser,
+      screen,
+    }) => {
+      await openExplorer(browser, `index=${FIXTURE_INDEX}`, 'networkidle');
+      await expectRowsLoaded(screen, '500 rows loaded');
+      await slider(screen).waitFor();
+
+      const release = Promise.withResolvers<void>();
+      await browser.route(/\/logs\/histogram\?/, async (route) => {
+        await release.promise;
+        await route.continue();
+      });
+
+      try {
+        // With the test viewport these ranges use 2 s and 10 s buckets respectively.
+        await screen.getByRole('button', '5m').click();
+        await expect.poll(() => slider(screen).getAttribute('aria-valuemax')).toBe('149');
+        await screen.getByRole('button', '15m').click();
+        await expect.poll(() => slider(screen).getAttribute('aria-valuemax')).toBe('89');
+      } finally {
+        release.resolve();
+      }
+    });
+
+    test('announces total and error counts for the same selected buckets', async ({
+      browser,
+      screen,
+    }) => {
+      await openExplorer(browser, `index=${FIXTURE_INDEX}`, 'networkidle');
+      await expectRowsLoaded(screen, '500 rows loaded');
+      await tabToHistogram(browser);
+
+      await browser.keyboard.press('Home');
+      await browser.keyboard.press('Shift+End');
+
+      const errors = FIXTURE_EVENT_COUNT / ERROR_EVERY;
+      await expect
+        .poll(() => slider(screen).getAttribute('aria-valuetext'))
+        .toContain(`${FIXTURE_EVENT_COUNT} events, ${errors} errors`);
     });
 
     test('lists the keys in the shortcut help', async ({ browser, screen }) => {

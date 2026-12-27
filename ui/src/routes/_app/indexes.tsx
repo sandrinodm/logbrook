@@ -45,7 +45,7 @@ function IndexesPage() {
   const createIndex = async (name: string): Promise<IndexMutationOutcome> => {
     const outcome = await createIndexFn({ data: { name } });
     if (outcome.ok) {
-      await refreshIndexLists(queryClient);
+      await refreshIndexLists(queryClient, name);
     }
 
     return outcome;
@@ -58,7 +58,7 @@ function IndexesPage() {
   const deleteIndex = async (name: string): Promise<IndexMutationOutcome> => {
     const outcome = await deleteIndexFn({ data: { name } });
     if (outcome.ok) {
-      await refreshIndexLists(queryClient);
+      await refreshIndexLists(queryClient, name);
       if (current === name) {
         await navigate({
           to: '.',
