@@ -72,11 +72,36 @@ fn smaller_archives_compact_behind_large_singleton_within_limits() {
         quota: None,
     };
 
+    // The active partition contains three small files and one large file.
+    // Closing it lets the three small files merge. Only an explicit
+    // compaction should rewrite the large archive for so little new data.
+    for (max_files, finish_before, expected) in [
+        (4, Some(999), 0),
+        (3, Some(999), 3),
+        (4, Some(1000), 3),
+        (4, None, 4),
+    ] {
+        let output = compact_export(
+            &mut conn,
+            CompactionRequest {
+                dir: dir.path(),
+                max_files,
+                max_bytes: u64::MAX,
+                partition_ms: 1000,
+                finish_before,
+                work: work(),
+            },
+        )
+        .unwrap();
+        assert_eq!(output.map_or(0, |file| file.replaced.len()), expected);
+    }
+
     for max_files in [0, 1] {
         assert!(
             compact_export(
                 &mut conn,
                 CompactionRequest {
+                    finish_before: None,
                     dir: dir.path(),
                     max_files,
                     max_bytes,
@@ -95,6 +120,7 @@ fn smaller_archives_compact_behind_large_singleton_within_limits() {
         compact_export(
             &mut conn,
             CompactionRequest {
+                finish_before: None,
                 dir: dir.path(),
                 max_files: 10,
                 max_bytes: smallest * 2 - 1,
@@ -109,6 +135,7 @@ fn smaller_archives_compact_behind_large_singleton_within_limits() {
     let file = compact_export(
         &mut conn,
         CompactionRequest {
+            finish_before: None,
             dir: dir.path(),
             max_files: 2,
             max_bytes,
@@ -135,12 +162,27 @@ fn smaller_archives_compact_behind_large_singleton_within_limits() {
     recover(&conn, dir.path()).unwrap();
     assert_eq!(archived_rows(&conn, dir.path()), before);
 
+    let background = || CompactionRequest {
+        dir: dir.path(),
+        max_files: 4,
+        max_bytes: u64::MAX,
+        partition_ms: 1000,
+        finish_before: Some(1000),
+        work: work(),
+    };
+    let file = compact_export(&mut conn, background()).unwrap().unwrap();
+    assert_eq!(file.count, 3);
+    publish(&mut conn, file).unwrap();
+    assert!(compact_export(&mut conn, background()).unwrap().is_none());
+    assert_eq!(archived_rows(&conn, dir.path()), before);
+
     // With one-millisecond partitions, every remaining eligible input is
     // isolated; a merged file spanning partitions must also be skipped.
     assert!(
         compact_export(
             &mut conn,
             CompactionRequest {
+                finish_before: None,
                 dir: dir.path(),
                 max_files: 10,
                 max_bytes: u64::MAX,
@@ -151,6 +193,59 @@ fn smaller_archives_compact_behind_large_singleton_within_limits() {
         .unwrap()
         .is_none()
     );
+}
+
+#[test]
+fn background_compaction_prefers_a_full_group_over_a_late_arrival() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = Connection::open_in_memory().unwrap();
+    migrate(&mut conn).unwrap();
+    let mut old_bytes = 0;
+    for (i, time) in [10, 1010, 1011, 1012, 1013, 11].into_iter().enumerate() {
+        let id = i as i64 + 1;
+        conn.execute(
+            "INSERT INTO events VALUES(?,'s',?,10,2,NULL,NULL,NULL,NULL,'msg','{}')",
+            params![id, time],
+        )
+        .unwrap();
+        conn.execute("UPDATE ingest_state SET next_id=?", params![id + 1])
+            .unwrap();
+        let file = export(&mut conn, dir.path(), time + 1).unwrap().unwrap();
+        if time < 1000 {
+            old_bytes += file.bytes;
+        }
+        publish(&mut conn, file).unwrap();
+    }
+
+    let cancelled = AtomicBool::new(false);
+    let request = |finish_before, max_bytes| CompactionRequest {
+        dir: dir.path(),
+        max_files: 4,
+        max_bytes,
+        partition_ms: 1000,
+        finish_before,
+        work: ArchiveWork {
+            cancelled: &cancelled,
+            deadline: Instant::now() + Duration::from_secs(30),
+            quota: None,
+        },
+    };
+    // Explicit compaction keeps its oldest-first order. A background merge
+    // also falls back to the older pair if the full group exceeds the budget.
+    for limits in [request(None, u64::MAX), request(Some(1500), old_bytes)] {
+        let file = compact_export(&mut conn, limits).unwrap().unwrap();
+        assert_eq!((file.min, file.max, file.count), (10, 11, 2));
+    }
+
+    let before = archived_rows(&conn, dir.path());
+    for expected in [(1010, 1013, 4), (10, 11, 2)] {
+        let file = compact_export(&mut conn, request(Some(1500), u64::MAX))
+            .unwrap()
+            .unwrap();
+        assert_eq!((file.min, file.max, file.count), expected);
+        publish(&mut conn, file).unwrap();
+    }
+    assert_eq!(archived_rows(&conn, dir.path()), before);
 }
 
 #[test]

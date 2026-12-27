@@ -40,6 +40,7 @@ struct CompactionLimits {
     max_files: usize,
     max_bytes: u64,
     partition_ms: i64,
+    finish_before: Option<i64>,
 }
 
 /// The rows chosen for one compaction, and the bytes they occupy.
@@ -124,16 +125,75 @@ fn lone_legacy_input(
     if layout.is_none() || limits.max_files == 0 {
         return None;
     }
-    rows.into_iter().find(|row| {
-        row.schema_version < PROJECTION_ARCHIVE_SCHEMA
-            && row.file_bytes <= limits.max_bytes
-            && row.min_time.div_euclid(limits.partition_ms)
-                == row.max_time.div_euclid(limits.partition_ms)
-    })
+    rows.into_iter()
+        .find(|row| row.schema_version < PROJECTION_ARCHIVE_SCHEMA)
 }
 
-/// Chooses the inputs of one compaction. Returns `None` unless some partition yields at least one
-/// input, or two inputs that fit together within the byte limit.
+/// Cap the preferred background group even if the configured file limit is larger.
+const BACKGROUND_GROUP_FILES: usize = 16;
+
+/// Wait for at least a quarter of a large file's size in smaller inputs
+/// before rewriting it for late arrivals in a closed partition.
+const MAX_BACKGROUND_SIZE_RATIO: u64 = 4;
+
+/// Finds the smallest full group of similar files that fits the byte limit.
+fn full_group(
+    partition: &[ArchiveRow],
+    limits: &CompactionLimits,
+    cancellation: QueryDeadline<'_>,
+) -> Result<Option<Selection>> {
+    let target = limits.max_files.min(BACKGROUND_GROUP_FILES);
+    if target < 2 {
+        return Ok(None);
+    }
+    for group in partition.windows(target) {
+        check_deadline(cancellation)?;
+        if group[target - 1].file_bytes <= group[0].file_bytes.saturating_mul(2) {
+            // Inputs are sorted by size. If this group exceeds the budget,
+            // all later groups in the partition will too.
+            return bounded_selection(group, target, limits, cancellation);
+        }
+    }
+    Ok(None)
+}
+
+fn bounded_selection(
+    group: &[ArchiveRow],
+    minimum: usize,
+    limits: &CompactionLimits,
+    cancellation: QueryDeadline<'_>,
+) -> Result<Option<Selection>> {
+    let mut start = 0;
+    let mut bytes = 0u64;
+    let mut count = 0;
+    for (index, row) in group.iter().enumerate() {
+        check_deadline(cancellation)?;
+        if count == limits.max_files || row.file_bytes > limits.max_bytes - bytes {
+            break;
+        }
+        if limits.finish_before.is_some()
+            && count > 0
+            && row.file_bytes > bytes.saturating_mul(MAX_BACKGROUND_SIZE_RATIO)
+        {
+            if count >= minimum {
+                break;
+            }
+            // A tiny singleton must not prevent a pair of larger peers
+            // later in the size-sorted partition from making progress.
+            start = index;
+            count = 0;
+            bytes = 0;
+        }
+        bytes += row.file_bytes;
+        count += 1;
+    }
+    Ok((count >= minimum).then(|| Selection {
+        rows: group[start..start + count].to_vec(),
+        bytes,
+    }))
+}
+
+/// Prioritize full background groups, then closed partitions, then projection migration.
 fn select_inputs(
     mut rows: Vec<ArchiveRow>,
     limits: CompactionLimits,
@@ -141,6 +201,10 @@ fn select_inputs(
     cancellation: QueryDeadline<'_>,
 ) -> Result<Option<Selection>> {
     let partition_ms = limits.partition_ms;
+    rows.retain(|row| {
+        row.min_time.div_euclid(partition_ms) == row.max_time.div_euclid(partition_ms)
+            && row.file_bytes <= limits.max_bytes
+    });
     // Prefer the oldest eligible partition, then its smallest inputs. Starting
     // with a large singleton can otherwise prevent two smaller files from ever
     // fitting, even though the same unchanged manifest is retried indefinitely.
@@ -159,55 +223,40 @@ fn select_inputs(
             ))
     });
 
-    let mut selected = Vec::new();
-    let mut bytes = 0u64;
-    let mut partition = None;
-    for row in &rows {
+    let mut fallback = None;
+    for partition in rows
+        .chunk_by(|a, b| a.min_time.div_euclid(partition_ms) == b.min_time.div_euclid(partition_ms))
+    {
         check_deadline(cancellation)?;
-        let key = row.min_time.div_euclid(partition_ms);
-        if row.max_time.div_euclid(partition_ms) != key {
-            continue;
-        }
-
-        if partition.is_some_and(|p| p != key) {
-            if selected.len() >= 2 {
-                break;
+        if let Some(boundary) = limits.finish_before {
+            // A late arrival in a closed partition must not take every pass
+            // while a full group is waiting in another partition.
+            if let Some(group) = full_group(partition, &limits, cancellation)? {
+                return Ok(Some(group));
             }
-
-            selected.clear();
-            bytes = 0;
+            if fallback.is_some()
+                || partition[0].min_time.div_euclid(partition_ms)
+                    >= boundary.div_euclid(partition_ms)
+            {
+                continue;
+            }
         }
-
-        if row.file_bytes > limits.max_bytes
-            || bytes.saturating_add(row.file_bytes) > limits.max_bytes
-        {
-            continue;
-        }
-        partition = Some(key);
-        bytes += row.file_bytes;
-        selected.push(row.clone());
-
-        if selected.len() >= limits.max_files {
+        fallback = bounded_selection(partition, 2, &limits, cancellation)?;
+        if limits.finish_before.is_none() && fallback.is_some() {
+            // Explicit compaction always takes the oldest eligible partition.
             break;
         }
     }
-
-    if selected.len() < 2 {
-        selected.clear();
-        if let Some(row) = lone_legacy_input(rows, &limits, layout) {
-            bytes = row.file_bytes;
-            selected.push(row);
-        }
-
-        if selected.is_empty() {
-            return Ok(None);
-        }
+    if fallback.is_some() {
+        return Ok(fallback);
     }
 
-    Ok(Some(Selection {
-        rows: selected,
-        bytes,
-    }))
+    Ok(
+        lone_legacy_input(rows, &limits, layout).map(|row| Selection {
+            bytes: row.file_bytes,
+            rows: vec![row],
+        }),
+    )
 }
 
 /// Verified merge paths and the digests checked again after reading the inputs.
@@ -354,6 +403,7 @@ pub(in crate::storage) fn compact_export(
         max_files,
         max_bytes,
         partition_ms,
+        finish_before,
         work,
     } = request;
     let cancellation = QueryDeadline {
@@ -370,6 +420,7 @@ pub(in crate::storage) fn compact_export(
         max_files,
         max_bytes,
         partition_ms,
+        finish_before,
     };
     let Some(selection) = select_inputs(rows, limits, layout.as_ref(), cancellation)? else {
         return Ok(None);
@@ -416,4 +467,43 @@ pub(in crate::storage) fn compact_export(
         reservation,
         replaced: plan.inputs.into_iter().map(|row| row.path).collect(),
     }))
+}
+
+#[test]
+fn closed_partition_balances_accumulated_bytes_and_skips_isolated_inputs() {
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    let deadline = QueryDeadline {
+        cancelled: &cancelled,
+        at: std::time::Instant::now() + std::time::Duration::from_secs(30),
+    };
+    let select = |sizes: &[u64]| {
+        let rows = sizes
+            .iter()
+            .map(|&file_bytes| ArchiveRow {
+                path: String::new(),
+                file_bytes,
+                min_time: 0,
+                max_time: 0,
+                min_id: 1,
+                max_id: 1,
+                row_count: 1,
+                schema_version: LEGACY_ARCHIVE_SCHEMA,
+                projection_sha256: None,
+            })
+            .collect();
+        let limits = CompactionLimits {
+            max_files: 4,
+            max_bytes: 250,
+            partition_ms: 1000,
+            finish_before: Some(1000),
+        };
+        select_inputs(rows, limits, None, deadline)
+            .unwrap()
+            .map(|s| s.bytes)
+    };
+    assert_eq!(select(&[24, 100]), None);
+    assert_eq!(select(&[25, 100]), Some(125));
+    assert_eq!(select(&[10, 15, 100]), Some(125));
+    assert_eq!(select(&[1, 100, 110]), Some(210));
+    assert_eq!(select(&[1, 125, 126]), None);
 }

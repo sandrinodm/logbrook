@@ -57,7 +57,7 @@ pub struct IndexHandle {
     /// Open storage for this index, shared by cloned handles.
     pub storage: Storage,
     /// Effective per-index policy and storage budgets.
-    pub config: Config,
+    pub config: Arc<Config>,
 }
 
 struct Entry {
@@ -210,7 +210,7 @@ impl IndexRegistry {
         let handle = IndexHandle {
             name: name.clone(),
             storage,
-            config,
+            config: Arc::new(config),
         };
 
         // stop_admission is synchronous and can race the native open. Do not
@@ -505,6 +505,9 @@ async fn maintenance_stopped(stop: &mut watch::Receiver<bool>) {
     drop(stop.wait_for(|stopped| *stopped).await);
 }
 
+/// Limit catch-up to four writer publications before compaction and the next size check.
+const MAX_ARCHIVE_BATCHES_PER_PASS: usize = 4;
+
 /// One maintenance pass at `now` (Unix milliseconds). Every step runs even when an earlier
 /// step freed nothing.
 async fn run_maintenance_pass(index: &IndexHandle, now: i64) -> Result<(), Error> {
@@ -514,11 +517,17 @@ async fn run_maintenance_pass(index: &IndexHandle, now: i64) -> Result<(), Error
         .await?;
     let size_expired = index.storage.enforce_size_limit().await?;
 
-    let archived = index
-        .storage
-        .archive(now.saturating_sub(index.config.archive_after_ms))
-        .await?;
-    let compacted = index.storage.compact().await?;
+    let before = now.saturating_sub(index.config.archive_after_ms);
+    let mut archived = 0;
+    for _ in 0..MAX_ARCHIVE_BATCHES_PER_PASS {
+        let batch = index.storage.archive_batch(before).await?;
+        archived += batch.rows;
+        if !batch.may_have_more {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let compacted = index.storage.compact_partitions(Some(before)).await?;
 
     let size_expired = size_expired + index.storage.enforce_size_limit().await?;
     if expired + size_expired + archived + compacted > 0 {
@@ -817,6 +826,110 @@ fn io_error(error: std::io::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn archive_index(data_dir: &Path, archive_batch_rows: usize) -> IndexHandle {
+        let config = Config {
+            storage: crate::config::StorageConfig {
+                data_dir: data_dir.to_owned(),
+                archive_batch_rows,
+                archive_partition_ms: 1000,
+                ..Default::default()
+            },
+            archive_after_ms: 100,
+            retention_ms: 3000,
+            ..Config::default()
+        };
+        IndexHandle {
+            name: DEFAULT_INDEX_NAME.to_owned(),
+            storage: Storage::open(config.storage.clone()).unwrap(),
+            config: Arc::new(config),
+        }
+    }
+
+    fn event(event_time: i64) -> crate::model::NormalizedEvent {
+        crate::model::NormalizedEvent {
+            event_time,
+            level: 30,
+            service: None,
+            logger: None,
+            host: None,
+            pid: None,
+            message: "catch-up".into(),
+            attributes: serde_json::json!({}),
+        }
+    }
+
+    #[tokio::test]
+    async fn archive_catch_up_continues_after_a_short_batch_in_an_earlier_partition() {
+        let root = tempfile::tempdir().unwrap();
+        let index = archive_index(root.path(), 2);
+        index
+            .storage
+            .append("a".into(), (1010..1024).map(event).collect())
+            .await
+            .unwrap();
+
+        // One late row per pass leaves three batches for the next partition.
+        for (late, oldest) in [(10, "1016"), (11, "1022"), (12, "NaN")] {
+            index
+                .storage
+                .append("a".into(), vec![event(late)])
+                .await
+                .unwrap();
+            run_maintenance_pass(&index, 2000).await.unwrap();
+            let metrics = index.storage.metrics_prometheus();
+            assert!(metrics.contains(&format!(
+                "logbrook_storage_oldest_eligible_hot_ms {oldest}\n"
+            )));
+        }
+        assert_eq!(index.storage.archive(1900).await.unwrap(), 0);
+        index.storage.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn archive_catch_up_bounds_each_pass_and_finishes_after_the_backlog() {
+        let root = tempfile::tempdir().unwrap();
+        let index = archive_index(root.path(), 1);
+        index
+            .storage
+            .append("a".into(), (10..19).map(event).collect())
+            .await
+            .unwrap();
+
+        for (files, oldest) in [(4, "14"), (8, "18"), (1, "NaN")] {
+            run_maintenance_pass(&index, 2000).await.unwrap();
+            let metrics = index.storage.metrics_prometheus();
+            assert!(metrics.contains(&format!(
+                "logbrook_storage_oldest_eligible_hot_ms {oldest}\n"
+            )));
+            assert!(metrics.contains(&format!("logbrook_storage_archive_files {files}\n")));
+        }
+
+        // A late arrival in the drained partition joins the existing archive.
+        index
+            .storage
+            .append("a".into(), vec![event(12)])
+            .await
+            .unwrap();
+        run_maintenance_pass(&index, 2000).await.unwrap();
+        let metrics = index.storage.metrics_prometheus();
+        assert!(metrics.contains("logbrook_storage_archive_files 1\n"));
+        for operation in ["export", "compaction"] {
+            let prefix = format!("logbrook_storage_archive_{operation}_bytes_total ");
+            let sample = metrics
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .unwrap();
+            assert!(sample.parse::<u64>().unwrap() > 0);
+        }
+        let query = crate::model::Query {
+            to: 2000,
+            limit: 100,
+            ..Default::default()
+        };
+        assert_eq!(index.storage.count(query).await.unwrap(), 10);
+        index.storage.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn slow_deletion_keeps_registry_ready_and_admitted_cancel_still_drains() {

@@ -151,7 +151,7 @@ pub(super) async fn list_indexes(
             vec![IndexHandle {
                 name: DEFAULT_INDEX_NAME.to_owned(),
                 storage: app.storage.clone(),
-                config: app.config.clone(),
+                config: Arc::clone(&app.config),
             }]
         },
         IndexRegistry::list,

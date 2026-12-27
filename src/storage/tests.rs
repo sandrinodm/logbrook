@@ -116,6 +116,52 @@ fn progress_metrics_observe_active_native_work_and_clear_after_completion() {
 }
 
 #[tokio::test]
+async fn archive_retry_hint_distinguishes_a_partition_boundary_from_the_cutoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Storage::open(StorageConfig {
+        data_dir: dir.path().to_owned(),
+        archive_batch_rows: 10,
+        archive_partition_ms: 1000,
+        ..StorageConfig::default()
+    })
+    .unwrap();
+    let rows = [10, 1010, 1200].map(|event_time| NormalizedEvent {
+        event_time,
+        ..event()
+    });
+    db.append("test".into(), rows.into()).await.unwrap();
+
+    for (count, retry) in [(1, true), (1, false), (0, false)] {
+        let batch = db.archive_batch(1200).await.unwrap();
+        assert_eq!((batch.rows, batch.may_have_more), (count, retry));
+    }
+    assert_eq!(db.archive(1201).await.unwrap(), 1);
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn temporary_space_includes_staged_archives_until_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Storage::open(StorageConfig {
+        data_dir: dir.path().to_owned(),
+        ..StorageConfig::default()
+    })
+    .unwrap();
+    let staged = dir.path().join("archives/output.tmp");
+    std::fs::write(&staged, b"staged").unwrap();
+    std::fs::write(dir.path().join("temp/spill"), b"spill").unwrap();
+
+    let metrics = db.metrics_prometheus();
+    assert!(metrics.contains("logbrook_storage_temp_bytes 11\n"));
+    assert!(metrics.contains("logbrook_storage_archive_bytes 0\n"));
+    std::fs::rename(&staged, staged.with_extension("parquet")).unwrap();
+    let metrics = db.metrics_prometheus();
+    assert!(metrics.contains("logbrook_storage_temp_bytes 5\n"));
+    assert!(metrics.contains("logbrook_storage_archive_bytes 6\n"));
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn progress_metrics_mark_idle_and_closed_connections_unavailable() {
     let dir = tempfile::tempdir().unwrap();
     let db = Storage::open(StorageConfig {

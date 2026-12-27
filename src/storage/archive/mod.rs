@@ -24,7 +24,7 @@ mod retention;
 pub(super) use compaction::compact_export;
 #[cfg(test)]
 pub(super) use export::export;
-pub(super) use export::export_bounded;
+pub(super) use export::{export_bounded, oldest_eligible_hot};
 pub(super) use migrations::migrate;
 #[cfg(test)]
 pub(super) use publication::publish;
@@ -61,6 +61,9 @@ pub(super) struct CompactionRequest<'a> {
     pub(super) max_files: usize,
     pub(super) max_bytes: u64,
     pub(super) partition_ms: i64,
+    /// Background jobs finish partitions ending before this boundary. Manual jobs
+    /// may merge any partition immediately.
+    pub(super) finish_before: Option<i64>,
     pub(super) work: ArchiveWork<'a>,
 }
 
