@@ -1455,7 +1455,8 @@ async fn idle_reader_takes_shared_queue_while_other_reader_is_busy() {
     let (reply, mut reply_rx) = oneshot::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
     let id = db.inner.next.fetch_add(1, Ordering::Relaxed);
-    db.inner.readers[0]
+    db.inner
+        .reader_queue
         .try_send(Read {
             id,
             query: Some(q.clone()),
@@ -1477,7 +1478,7 @@ async fn idle_reader_takes_shared_queue_while_other_reader_is_busy() {
         .unwrap();
 
     cancelled.store(true, Ordering::Release);
-    for interrupt in &db.inner.interrupts {
+    for interrupt in db.inner.interrupts.iter() {
         interrupt(id);
     }
 
@@ -1959,6 +1960,104 @@ fn initial_tail_checkpoint_skips_archive_files_but_replay_checks_integrity() {
 }
 
 #[tokio::test]
+async fn read_budgets_match_public_json_including_separators_and_cursors() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Storage::open(StorageConfig {
+        data_dir: dir.path().to_owned(),
+        ..StorageConfig::default()
+    })
+    .unwrap();
+    let mut row = event();
+    row.message = "quote \" newline\n and unicode λ".into();
+    row.attributes = serde_json::json!({"escaped": ["\u{0}", "\\"]});
+    let mut another = row.clone();
+    another.level = 50;
+    another.event_time += 10;
+    db.append("a".into(), vec![row.clone(), another, row])
+        .await
+        .unwrap();
+    let mut query = Query {
+        from: 0,
+        to: 100,
+        limit: 2,
+        cursor_scope: crate::query_cursor::CursorScope::Named("example".into()),
+        ..Query::default()
+    };
+    for expected_rows in [2, 1, 0] {
+        let page = db.search(query.clone()).await.unwrap();
+        assert_eq!(page.events.len(), expected_rows);
+        assert_eq!(page.next_cursor.is_some(), expected_rows == 2);
+        let expected = serde_json::to_vec(&page).unwrap();
+        for operation in [Operation::Search, Operation::SearchJson] {
+            assert!(matches!(
+                db.query_bounded(query.clone(), operation, Some(expected.len() - 1))
+                    .await,
+                Err(Error {
+                    kind: ErrorKind::TooLarge,
+                    ..
+                })
+            ));
+        }
+        let answer = db
+            .query_bounded(query.clone(), Operation::SearchJson, Some(expected.len()))
+            .await
+            .unwrap();
+        let Answer::SearchJson(body) = answer else {
+            panic!("expected encoded response")
+        };
+        assert_eq!(body, expected);
+        if let Some(cursor) = page.next_cursor {
+            query.cursor = Some(cursor);
+        } else {
+            query.cursor = None;
+            query.from = 99;
+        }
+    }
+
+    query.from = 0;
+    let histogram = || Operation::Histogram {
+        interval_ms: 10,
+        include_errors: true,
+    };
+    let buckets = db
+        .histogram_with_errors(query.clone(), 10, true)
+        .await
+        .unwrap();
+    let facets = db.facets(query.clone()).await.unwrap();
+    for (operation, exact, retry) in [
+        (
+            histogram(),
+            serde_json::json!({"buckets": buckets}),
+            histogram(),
+        ),
+        (
+            Operation::Facets,
+            serde_json::json!(facets),
+            Operation::Facets,
+        ),
+        (
+            Operation::Count,
+            serde_json::json!({"count": 3}),
+            Operation::Count,
+        ),
+    ] {
+        let size = serde_json::to_vec(&exact).unwrap().len();
+        assert!(matches!(
+            db.query_bounded(query.clone(), operation, Some(size - 1))
+                .await,
+            Err(Error {
+                kind: ErrorKind::TooLarge,
+                ..
+            })
+        ));
+        db.query_bounded(query.clone(), retry, Some(size))
+            .await
+            .unwrap();
+    }
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn initial_tail_validates_query_and_named_cursor_exact_byte_budget() {
     let dir = tempfile::tempdir().unwrap();
     let db = Storage::open(StorageConfig {
@@ -2304,7 +2403,8 @@ async fn timed_out_query_releases_reader_only_after_native_completion() {
     let (reply, reply_rx) = oneshot::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
     let id = db.inner.next.fetch_add(1, Ordering::Relaxed);
-    db.inner.readers[0]
+    db.inner
+        .reader_queue
         .try_send(Read {
             id,
             query: Some(q.clone()),
@@ -2352,7 +2452,7 @@ async fn timed_out_query_releases_reader_only_after_native_completion() {
     let recovery_db = db.clone();
     let recovery_q = q.clone();
     let recovery = tokio::spawn(async move { recovery_db.count(recovery_q).await });
-    let reader = &db.inner.readers[0];
+    let reader = &db.inner.reader_queue;
     tokio::time::timeout(Duration::from_secs(30), async {
         while reader.capacity() == reader.max_capacity() {
             tokio::task::yield_now().await;

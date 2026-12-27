@@ -289,6 +289,37 @@ async fn serde_oracle_covers_hot_legacy_typed_mixed_backfill_and_restart() {
 }
 
 #[tokio::test]
+async fn counts_without_a_string_slot_include_legacy_projected_and_hot_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Storage::open(config(dir.path(), false)).unwrap();
+    let batch = || {
+        vec![
+            event(0, json!({"user": 7, "region": "west"})),
+            event(1, json!({"user": "7", "region": "east"})),
+        ]
+    };
+    db.append("s".into(), batch()).await.unwrap();
+    db.archive(1000).await.unwrap();
+    db.shutdown().await.unwrap();
+    drop(db);
+
+    let db = Storage::open(config(dir.path(), true)).unwrap();
+    db.append("s".into(), batch()).await.unwrap();
+    db.archive(1000).await.unwrap();
+    db.append("s".into(), batch()).await.unwrap();
+    assert_eq!(db.count(query(&[])).await.unwrap(), 6);
+    for (conditions, expected) in [
+        (vec![("region", json!("west"))], 3),
+        (vec![("user", json!(7))], 3),
+        (vec![("user", json!(7)), ("region", json!("east"))], 0),
+        (vec![("user", json!("7")), ("region", json!("east"))], 3),
+    ] {
+        assert_eq!(db.count(query(&conditions)).await.unwrap(), expected);
+    }
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn projected_paging_highwater_late_ids_and_retention_preserve_boundaries() {
     let dir = tempfile::tempdir().unwrap();
     let db = Storage::open(config(dir.path(), true)).unwrap();

@@ -112,6 +112,9 @@ pub struct HistogramBucket {
     pub time: i64,
     /// Number of matching events represented by this facet or bucket.
     pub count: u64,
+    /// Number of matching events with level >= 50, when requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_count: Option<u64>,
 }
 
 /// The category of a failure. It decides the HTTP status a failure maps to.

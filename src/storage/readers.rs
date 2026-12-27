@@ -4,7 +4,7 @@ use super::{
     Metrics, ProjectionStatus, Result, Storage, WorkerHealth, db_error,
     interrupt::{Cancellation, ConnectionOwner, reader_interrupt, spawn_reader_watchdog},
     leases::ArchiveLeases,
-    query::{QueryDeadline, ResultBudget, response_too_large, run_query},
+    query::{QueryDeadline, run_query},
     queue_error, storage_unavailable,
 };
 use crate::model::{Error, ErrorKind, Facets, HistogramBucket, Query, SearchResult};
@@ -42,9 +42,13 @@ pub(super) type RunningQuery = Arc<Mutex<Option<ActiveQuery>>>;
 pub(super) enum Operation {
     ProjectionStatus,
     Search,
+    SearchJson,
     Count,
     Facets,
-    Histogram(i64),
+    Histogram {
+        interval_ms: i64,
+        include_errors: bool,
+    },
     #[cfg(test)]
     ObserveNative(NativeCompletionProbe),
     Tail(Option<i64>),
@@ -59,10 +63,10 @@ pub(super) struct NativeCompletionProbe {
     pub(super) release: std::sync::mpsc::Receiver<()>,
 }
 
-#[derive(serde::Serialize)]
 pub(super) enum Answer {
     ProjectionStatus(ProjectionStatus),
     Search(SearchResult),
+    SearchJson(Vec<u8>),
     Count(u64),
     Facets(Facets),
     Histogram(Vec<HistogramBucket>),
@@ -96,21 +100,19 @@ pub(super) struct ReaderShared {
     pub(super) max_result_bytes: usize,
 }
 
-/// Starts the reader queue with one watchdog and one worker per connection. Returns a
-/// sender for the queue per reader, and each reader's interrupt hook.
+/// Starts the shared queue with one watchdog, worker and interrupt hook per connection.
 pub(super) fn spawn_reader_side(
     connections: Vec<Connection>,
     capacity: usize,
     shared: &ReaderShared,
     joins: &mut Vec<thread::JoinHandle<()>>,
-) -> (Vec<mpsc::Sender<Read>>, Vec<ReaderInterrupt>) {
+) -> (mpsc::Sender<Read>, Vec<ReaderInterrupt>) {
     // Readers compete for one shared queue so an idle connection can take
     // the next request while another connection is still running SQL.
     let (queue, queue_rx) = mpsc::channel::<Read>(capacity);
     let queue_rx = Arc::new(Mutex::new(queue_rx));
-    let senders = connections.iter().map(|_| queue.clone()).collect();
     let interrupts = spawn_readers(connections, &queue_rx, shared, joins);
-    (senders, interrupts)
+    (queue, interrupts)
 }
 
 /// Starts one watchdog and one worker per connection. The workers take requests from
@@ -120,7 +122,7 @@ fn spawn_readers(
     queue: &Arc<Mutex<mpsc::Receiver<Read>>>,
     shared: &ReaderShared,
     joins: &mut Vec<thread::JoinHandle<()>>,
-) -> Vec<Arc<dyn Fn(u64) + Send + Sync>> {
+) -> Vec<ReaderInterrupt> {
     let mut interrupts = Vec::with_capacity(connections.len());
 
     for connection in connections {
@@ -311,17 +313,10 @@ impl Storage {
         }
 
         let id = self.inner.next.fetch_add(1, Ordering::Relaxed);
-        let index = self
-            .inner
-            .readers
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, reader)| reader.capacity())
-            .map(|(index, _)| index)
-            .unwrap();
         let (tx, rx) = oneshot::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
-        self.inner.readers[index]
+        self.inner
+            .reader_queue
             .try_send(Read {
                 id,
                 query: Some(query),
@@ -352,12 +347,7 @@ impl Storage {
         let _cancellation = self.cancellation(id, &cancelled);
 
         match tokio::time::timeout(timeout, rx).await {
-            Ok(reply) => {
-                let answer = reply.map_err(db_error)??;
-                check_response_size(&answer, self.inner.max_result_bytes)?;
-
-                Ok(answer)
-            }
+            Ok(reply) => reply.map_err(db_error)?,
             Err(_) => Err(self.abandon(id, &cancelled)),
         }
     }
@@ -365,11 +355,11 @@ impl Storage {
     /// Cancels query `id` when the returned guard drops, so a caller that stops waiting
     /// also stops its queued or running query.
     fn cancellation(&self, id: u64, cancelled: &Arc<AtomicBool>) -> Cancellation {
-        let interrupts = self.inner.interrupts.clone();
+        let interrupts = Arc::clone(&self.inner.interrupts);
         Cancellation {
             cancelled: Arc::clone(cancelled),
             interrupt: Arc::new(move |id| {
-                for interrupt in &interrupts {
+                for interrupt in interrupts.iter() {
                     interrupt(id);
                 }
             }),
@@ -383,7 +373,7 @@ impl Storage {
         self.inner.metrics.timeouts.fetch_add(1, Ordering::Relaxed);
         cancelled.store(true, Ordering::Release);
 
-        for interrupt in &self.inner.interrupts {
+        for interrupt in self.inner.interrupts.iter() {
             interrupt(id);
         }
 
@@ -392,18 +382,4 @@ impl Storage {
             "query deadline exceeded; reader remains occupied until completion",
         )
     }
-}
-
-/// Serializes `answer` into a budget of `max_bytes`, so an oversized response fails
-/// before it is sent.
-fn check_response_size(answer: &Answer, max_bytes: usize) -> Result<()> {
-    let mut budget = ResultBudget {
-        remaining: max_bytes,
-        deadline: None,
-        cancelled: None,
-    };
-    serde_json::to_writer(&mut budget, answer)
-        .map_err(|error| response_too_large().with_source(error))?;
-
-    Ok(())
 }

@@ -875,6 +875,16 @@
             }
           },
           {
+            "name": "include_errors",
+            "in": "query",
+            "required": false,
+            "description": "Include the count of matching events with level >= 50 in each bucket, using the same snapshot and filters.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
             "name": "filter",
             "in": "query",
             "required": false,
@@ -2534,6 +2544,16 @@
             }
           },
           {
+            "name": "include_errors",
+            "in": "query",
+            "required": false,
+            "description": "Include the count of matching events with level >= 50 in each bucket, using the same snapshot and filters.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
             "name": "filter",
             "in": "query",
             "required": false,
@@ -3557,6 +3577,11 @@
           "count": {
             "type": "integer",
             "minimum": 0
+          },
+          "error_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Matching events with level >= 50. Present only with include_errors=true, including zero."
           }
         }
       },
