@@ -5,11 +5,15 @@ use super::{
 };
 use crate::model::Error;
 use sha2::{Digest, Sha256, Sha512};
-use std::{collections::BTreeMap, io::BufReader, path::Path, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 use subtle::ConstantTimeEq;
 use tokio_rustls::{
     TlsAcceptor,
-    rustls::{self, RootCertStore, pki_types::PrivateKeyDer, server::WebPkiClientVerifier},
+    rustls::{
+        self, RootCertStore,
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+        server::WebPkiClientVerifier,
+    },
 };
 
 /// Server nonce bytes sent in every HELO.
@@ -292,7 +296,7 @@ fn entropy_unavailable() -> Error {
 }
 
 fn load_acceptor(tls: &TlsConfig) -> Result<TlsAcceptor, Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .map_err(|error| Error::invalid("invalid TLS protocol configuration").with_source(error))?;
@@ -357,11 +361,9 @@ fn hex(bytes: &[u8]) -> String {
     output
 }
 
-fn certificates(path: &Path) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, Error> {
-    let mut reader = BufReader::new(std::fs::File::open(path).map_err(|error| {
-        Error::invalid("cannot open Forward certificate file").with_source(error)
-    })?);
-    let certs = rustls_pemfile::certs(&mut reader)
+fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, Error> {
+    let certs = CertificateDer::pem_file_iter(path)
+        .map_err(|error| Error::invalid("cannot open Forward certificate file").with_source(error))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| Error::invalid("invalid Forward certificate PEM").with_source(error))?;
     if certs.is_empty() {
@@ -372,10 +374,10 @@ fn certificates(path: &Path) -> Result<Vec<rustls::pki_types::CertificateDer<'st
 }
 
 fn private_key(path: &Path) -> Result<PrivateKeyDer<'static>, Error> {
-    let mut reader = BufReader::new(std::fs::File::open(path).map_err(|error| {
-        Error::invalid("cannot open Forward TLS private key").with_source(error)
-    })?);
-    rustls_pemfile::private_key(&mut reader)
+    PrivateKeyDer::pem_file_iter(path)
+        .map_err(|error| Error::invalid("cannot open Forward TLS private key").with_source(error))?
+        .next()
+        .transpose()
         .map_err(|error| Error::invalid("invalid Forward TLS private key").with_source(error))?
         .ok_or_else(|| Error::invalid("missing Forward TLS private key"))
 }
@@ -383,6 +385,36 @@ fn private_key(path: &Path) -> Result<PrivateKeyDer<'static>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pem_loading_keeps_chain_order_and_distinguishes_missing_and_invalid_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("chain.pem");
+        let leaf = include_str!("../../tests/fixtures/forward/tls/server.pem");
+        let ca = include_str!("../../tests/fixtures/forward/tls/ca.pem");
+        std::fs::write(&path, format!("{leaf}\n{ca}")).unwrap();
+        assert_eq!(
+            certificates(&path).unwrap(),
+            [
+                CertificateDer::from_pem_slice(leaf.as_bytes()).unwrap(),
+                CertificateDer::from_pem_slice(ca.as_bytes()).unwrap()
+            ]
+        );
+        assert_eq!(
+            private_key(&path).unwrap_err().message,
+            "missing Forward TLS private key"
+        );
+
+        std::fs::write(
+            &path,
+            "-----BEGIN PRIVATE KEY-----\n!\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        assert_eq!(
+            private_key(&path).unwrap_err().message,
+            "invalid Forward TLS private key"
+        );
+    }
 
     #[test]
     fn load_preserves_explicit_hostname_and_needs_none_for_other_modes() {
