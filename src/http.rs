@@ -160,7 +160,7 @@ struct App {
     registry: Option<IndexRegistry>,
     index: Option<String>,
     storage: Storage,
-    config: Config,
+    config: Arc<Config>,
 
     requests: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
@@ -207,7 +207,7 @@ fn router_inner(storage: Storage, config: Config, registry: Option<IndexRegistry
         bytes: Arc::new(Semaphore::new(config.max_decoded_bytes)),
         raw_bytes: Arc::new(Semaphore::new(config.max_inflight_body_bytes)),
         metrics_jobs: Arc::new(Semaphore::new(1)),
-        config,
+        config: Arc::new(config),
         rejected: Arc::new(AtomicU64::new(0)),
         durations: Arc::new(Mutex::new(BTreeMap::new())),
         overloads: Arc::new(Mutex::new(BTreeMap::new())),
@@ -648,7 +648,7 @@ async fn append(
         raw_permit,
     } = receive_body(&app, request.into_body()).await?;
 
-    let config = app.config.clone();
+    let config = Arc::clone(&app.config);
     let budget = Arc::clone(&app.bytes);
     // The admission and raw permits return with the parse result, so they outlive it.
     let (parsed, _admission, _raw) = tokio::task::spawn_blocking(move || {

@@ -462,6 +462,7 @@ mod tests {
         let error = compact_export(
             &mut conn,
             CompactionRequest {
+                finish_before: None,
                 dir: dir.path(),
                 max_files: 4,
                 max_bytes: 1024 * 1024,
@@ -569,6 +570,7 @@ mod tests {
         let file = compact_export(
             &mut conn,
             CompactionRequest {
+                finish_before: None,
                 dir: dir.path(),
                 max_files: 4,
                 max_bytes: 1024 * 1024,
@@ -589,6 +591,7 @@ mod tests {
             compact_export(
                 &mut conn,
                 CompactionRequest {
+                    finish_before: None,
                     dir: dir.path(),
                     max_files: 4,
                     max_bytes: 1024 * 1024,

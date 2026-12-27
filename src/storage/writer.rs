@@ -270,6 +270,12 @@ impl Writer {
             drop(scope);
 
             if result.is_ok() {
+                let counter = if replaced.is_empty() {
+                    &self.metrics.archive_export_bytes
+                } else {
+                    &self.metrics.archive_compaction_bytes
+                };
+                counter.fetch_add(file_bytes, Ordering::Relaxed);
                 lease.retire(replaced);
                 self.disk.published(file_bytes);
             }
