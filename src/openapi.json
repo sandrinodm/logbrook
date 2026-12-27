@@ -1454,7 +1454,7 @@
           "Default index"
         ],
         "summary": "Tail the default index",
-        "description": "Streams events as Server-Sent Events, in ingestion order. Without `Last-Event-ID` the stream starts after the newest committed event; with it, retained events after that ID are replayed first.\n\n`log` frames carry one event. A `cursor` frame means the stream has caught up. `gap` and `error` frames end the stream; after a `gap`, search the retained history before you reconnect.\n\nFrame IDs are opaque resume tokens bound to the route and filters. They aren't interchangeable with `next_cursor` values or event `id`s.",
+        "description": "Streams events as Server-Sent Events, in ingestion order. Without `Last-Event-ID` the stream starts after the newest committed event. With it, retained events after that ID are replayed first. A full reader queue returns `429` before the stream opens. An open stream retries from its last resume point when the queue is full.\n\n`log` frames carry one event. A `cursor` frame means the stream has caught up. `gap` and `error` frames end the stream. After a `gap`, search the retained history before you reconnect.\n\nFrame IDs are opaque resume tokens bound to the route and filters. They aren't interchangeable with `next_cursor` values or event `id`s.",
         "security": [
           {
             "bearerAuth": []
@@ -2931,7 +2931,7 @@
           "Logs"
         ],
         "summary": "Tail an index",
-        "description": "Streams events as Server-Sent Events, in ingestion order. Without `Last-Event-ID` the stream starts after the newest committed event; with it, retained events after that ID are replayed first.\n\n`log` frames carry one event. A `cursor` frame means the stream has caught up. `gap` and `error` frames end the stream; after a `gap`, search the retained history before you reconnect.\n\nFrame IDs are opaque resume tokens bound to the route and filters. They aren't interchangeable with `next_cursor` values or event `id`s.",
+        "description": "Streams events as Server-Sent Events, in ingestion order. Without `Last-Event-ID` the stream starts after the newest committed event. With it, retained events after that ID are replayed first. A full reader queue returns `429` before the stream opens. An open stream retries from its last resume point when the queue is full.\n\n`log` frames carry one event. A `cursor` frame means the stream has caught up. `gap` and `error` frames end the stream. After a `gap`, search the retained history before you reconnect.\n\nFrame IDs are opaque resume tokens bound to the route and filters. They aren't interchangeable with `next_cursor` values or event `id`s.",
         "security": [
           {
             "bearerAuth": []

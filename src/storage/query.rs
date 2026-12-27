@@ -653,10 +653,8 @@ impl<'a> Plan<'a> {
         })
     }
 
-    /// Answers an initial tail request with the snapshot's high-water mark and no rows.
-    fn initial_tail(&self, snapshot: ReadSnapshot<'_>) -> Result<Answer> {
-        // Initial tail requests only publish the snapshot's high-water mark. They
-        // never replay rows, so opening or validating archive files is unnecessary.
+    /// An initial or caught-up tail only needs the snapshot's high-water mark.
+    fn tail_checkpoint(&self, snapshot: ReadSnapshot<'_>) -> Result<Answer> {
         let token = TailCursor::new(self.original)?.encode(self.high)?;
         if token.len().saturating_add(TAIL_CHECKPOINT_FRAME_BYTES) > self.max_bytes {
             return Err(Error::new(
@@ -830,10 +828,12 @@ pub(super) fn run_query(
     let plan = Plan::resolve(&snapshot, q, &op, max_bytes, cancellation)?;
     plan.check_live()?;
 
-    // Keep the initial tail check after query/cursor validation and the transactional metadata
-    // reads, and before any archive file is opened.
-    if matches!(op, Operation::Tail(None)) {
-        return plan.initial_tail(snapshot);
+    // Validate the cursor and retention watermark in this snapshot first.
+    // No ID can match both id > after and id <= high when they are equal.
+    if let Operation::Tail(after) = op
+        && after.is_none_or(|id| id == plan.high)
+    {
+        return plan.tail_checkpoint(snapshot);
     }
 
     let mut dataset = Dataset::read(&snapshot, dir, &plan, &op)?;

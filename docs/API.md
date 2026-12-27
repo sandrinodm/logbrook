@@ -243,7 +243,9 @@ Real IDs start with your index name, and `log` data is a complete event object. 
 
 To resume, save the SSE ID of the last `log` or `cursor` frame you processed and reconnect with `Last-Event-ID: <that id>`, using the same index, route style and filters. The server replays matching events still retained after that point, then follows new ones. A resume ID with different filters returns `400` before the stream starts. Treat the ID as opaque, keep its index prefix, and don't confuse it with a search `next_cursor` or the event's own `id`.
 
-Two frames end the stream. `gap` means the resume point has expired under retention, or the next event is larger than the per-subscriber output limit; `error` means the tail query failed. After a `gap`, search the retained history before reconnecting, because resuming again cannot recover expired events. If the very first event to replay is over the output limit, the request fails with `413` before streaming starts. Other failures before the stream starts are ordinary HTTP errors. A long replay does not cause a gap by itself. Clients reconnect and store IDs themselves; the server does neither.
+If the reader queue is full when you connect, the request returns `429`. Once the stream is open, the server retries a full queue from the same resume point with a delay of up to 250 ms between attempts. Retention still applies while the stream waits.
+
+Two frames end the stream. A `gap` means the resume point has expired under retention or the next event is larger than the per-subscriber output limit. An `error` means the tail query failed. After a `gap`, search the retained history before reconnecting, because resuming again cannot recover expired events. If the very first event to replay is over the output limit, the request fails with `413` before streaming starts. Other failures before the stream starts are ordinary HTTP errors. A long replay does not cause a gap by itself. Clients handle reconnection and save their own resume IDs.
 
 ## Limits and errors
 

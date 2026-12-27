@@ -27,6 +27,10 @@ const SSE_CONTINUATION_LINE_BYTES: usize = 6;
 /// Panic message for a cursor the query already validated. Encoding it again cannot fail.
 const VALIDATED_CURSOR: &str = "validated query cursor";
 
+/// Stagger retries when a commit wakes more tails than the reader queue can admit.
+const INITIAL_RETRY_MS: u64 = 20;
+const MAX_RETRY_MS: u64 = 250;
+
 fn tail_cursor_expired(error: &Error) -> bool {
     error.kind == ErrorKind::CursorExpired
 }
@@ -112,24 +116,22 @@ pub(super) async fn tail(
         .tail_filtered_bounded(after, query.clone(), app.config.max_tail_buffer_bytes)
         .await
         .map_err(|e| query_error(&app, e));
-    if let Err(error) = &first
-        && !tail_cursor_expired(error)
-    {
-        return Err(error.clone());
-    }
-
-    let state = TailStream {
+    let mut state = TailStream {
         app,
         query,
         cursor_codec,
-        result: first,
+        resume: None,
         _permit: permit,
         pending: VecDeque::new(),
         ended: false,
         wait: false,
-        fetch: false,
         commits,
     };
+    match first {
+        Ok(page) => state.queue_page(page),
+        Err(error) if tail_cursor_expired(&error) => state.end_with_error(&error),
+        Err(error) => return Err(error),
+    }
     // Pull one bounded page at a time. A full replay page is drained immediately;
     // downstream demand is the backpressure signal and no backlog size implies loss.
     let stream = futures_util::stream::unfold(state, |mut state| async move {
@@ -146,8 +148,8 @@ struct TailStream {
     app: App,
     query: Query,
     cursor_codec: TailCursor,
-    /// The latest storage page. Its `next_cursor` is where the next fetch resumes.
-    result: Result<SearchResult, Error>,
+    /// Only the resume token survives once a page is encoded as frames.
+    resume: Option<String>,
     /// Holds one tail-subscriber slot for as long as the stream lives.
     _permit: OwnedSemaphorePermit,
     /// Frames already decided but not yet sent.
@@ -155,76 +157,53 @@ struct TailStream {
     ended: bool,
     /// The last page was empty, so wait for a commit before fetching again.
     wait: bool,
-    /// Every queued frame has been sent, so the next page may be fetched.
-    fetch: bool,
     commits: watch::Receiver<u64>,
 }
 
 impl TailStream {
     /// The next frame, or `None` when the stream is over.
     async fn next_frame(&mut self) -> Option<SseEvent> {
-        if self.ended && self.pending.is_empty() {
-            return None;
-        }
-
-        if self.pending.is_empty() && !self.refill().await {
-            return None;
-        }
-
-        let next = self.pending.pop_front().expect("SSE frame");
-
         if self.pending.is_empty() && !self.ended {
-            self.fetch = true;
+            self.refill().await;
         }
 
-        Some(next)
+        self.pending.pop_front()
     }
 
-    /// Queues frames for the next page, waiting for a commit or fetching first when needed.
-    /// Returns `false` when the storage is gone and the stream must end without a frame.
-    async fn refill(&mut self) -> bool {
+    /// Requests another page only after the previous frames have drained.
+    async fn refill(&mut self) {
         if self.wait {
             tokio::select! {
                 _ = self.commits.changed() => {},
                 _ = tokio::time::sleep(Duration::from_millis(self.app.config.tail_poll_ms)) => {},
             }
-
-            if !self.app.storage.is_ready() {
-                return false;
-            }
         }
 
-        if self.fetch {
-            let cursor = self
-                .result
-                .as_ref()
-                .ok()
-                .and_then(|page| page.next_cursor.clone());
-            self.result = self
+        let mut backoff = INITIAL_RETRY_MS;
+        while self.app.storage.is_ready() {
+            // A full queue rejected the read before it ran. Keep the same cursor
+            // until a page succeeds, even if a newer commit arrives during sleep.
+            let result = self
                 .app
                 .storage
                 .tail_filtered_bounded(
-                    cursor,
+                    self.resume.clone(),
                     self.query.clone(),
                     self.app.config.max_tail_buffer_bytes,
                 )
                 .await
                 .map_err(|error| query_error(&self.app, error));
-        }
-
-        let empty = SearchResult {
-            events: vec![],
-            next_cursor: None,
-        };
-        match std::mem::replace(&mut self.result, Ok(empty)) {
-            Err(error) => self.end_with_error(&error),
-            Ok(page) => {
-                self.queue_page(&page);
-                self.result = Ok(page);
+            match result {
+                Ok(page) => return self.queue_page(page),
+                Err(error) if error.kind == ErrorKind::Overloaded => {
+                    let jitter = getrandom::u64().unwrap_or_default() % (backoff / 2 + 1);
+                    tokio::time::sleep(Duration::from_millis(backoff - jitter)).await;
+                    backoff = (backoff * 2).min(MAX_RETRY_MS);
+                }
+                Err(error) => return self.end_with_error(&error),
             }
         }
-
-        true
+        self.ended = true;
     }
 
     /// Ends the stream with a gap or error frame.
@@ -241,12 +220,14 @@ impl TailStream {
 
     /// Queues one event frame per event in the page, then a checkpoint when the page was
     /// empty. An event that would exceed the byte budget ends the stream instead.
-    fn queue_page(&mut self, page: &SearchResult) {
+    fn queue_page(&mut self, page: SearchResult) {
         let budget = self.app.config.max_tail_buffer_bytes;
         let mut bytes = 0usize;
 
-        for event in &page.events {
-            let data = serde_json::to_string(event).expect("event serialization");
+        self.wait = page.events.is_empty();
+        self.resume = page.next_cursor;
+        for event in page.events {
+            let data = serde_json::to_string(&event).expect("event serialization");
             let cursor = self
                 .cursor_codec
                 .encode(event.id.parse().expect("stored event ID"))
@@ -268,10 +249,8 @@ impl TailStream {
                 .push_back(SseEvent::default().event("log").id(cursor).data(data));
         }
 
-        self.wait = page.events.is_empty();
-
         if self.pending.is_empty() {
-            self.queue_checkpoint(page.next_cursor.clone());
+            self.queue_checkpoint(self.resume.clone());
         }
     }
 
