@@ -3089,12 +3089,25 @@ async fn indexed_metrics_declare_storage_before_alphabetically_first_index() {
     for index in ["aaa", "default"] {
         for role in ["reader", "maintenance"] {
             let labels = format!("{{index=\"{index}\",role=\"{role}\",worker=\"0\"}}");
-            assert!(text.contains(&format!(
-                "logbrook_storage_query_progress_available{labels} 0\n"
-            )));
-            assert!(text.contains(&format!(
-                "logbrook_storage_query_progress_fraction{labels} NaN\n"
-            )));
+            let sample = |gauge: &str| {
+                let prefix = format!("logbrook_storage_query_progress_{gauge}{labels} ");
+                text.lines()
+                    .find_map(|line| line.strip_prefix(&prefix))
+                    .unwrap_or_else(|| panic!("missing {prefix}"))
+            };
+
+            // The first maintenance pass starts immediately and can overlap the scrape.
+            // No reader queries run in this test.
+            match (role, sample("available")) {
+                ("maintenance", "1") => {
+                    let fraction = sample("fraction").parse::<f64>().unwrap();
+                    assert!((0.0..=1.0).contains(&fraction));
+                }
+                (_, available) => {
+                    assert_eq!(available, "0");
+                    assert_eq!(sample("fraction"), "NaN");
+                }
+            }
         }
     }
 
