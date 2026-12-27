@@ -10,7 +10,7 @@ The browser never sees a Logbrook token. The BFF reads its tokens from its envir
 
 ## Run it locally
 
-Needs Node 26 and pnpm 12.1.
+Needs Node 26 and pnpm 12.31.0.
 
 ```sh
 pnpm install

@@ -307,7 +307,6 @@ async function measureFilter(page: Page): Promise<void> {
       const probe = (
         window as unknown as { filterProbe: { busyAt: number; idleAt: number; clickAt: number } }
       ).filterProbe;
-      const grid = document.querySelector('[role=grid]');
       new MutationObserver(() => {
         const busy = document.querySelector('[role=grid]')?.getAttribute('aria-busy') === 'true';
         if (busy && probe.busyAt === 0) {
@@ -322,7 +321,6 @@ async function measureFilter(page: Page): Promise<void> {
         subtree: true,
         attributeFilter: ['aria-busy'],
       });
-      void grid;
     });
     // The click time is taken inside the page, when the event arrives, so the time Playwright spends
     // checking that the button is visible and still is not counted.

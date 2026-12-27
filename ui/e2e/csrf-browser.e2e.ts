@@ -135,7 +135,10 @@ describe('server functions and cross-site requests', () => {
     screen,
   }) => {
     const recorded = await recordCreateRequest(browser, screen);
-    await expect.poll(indexNames).toContain(RECORDED_NAME);
+    // The recorder sees the POST before it reaches the server. The dialog closes after both
+    // lists refresh, so the switcher has released Logbrook's single list permit by then.
+    await screen.getByRole('dialog').waitFor({ state: 'detached' });
+    expect(await indexNames()).toContain(RECORDED_NAME);
     const origin = new URL(bff.url).origin;
 
     const crossSite = await replay(recorded, FORBIDDEN_NAME, {
