@@ -655,10 +655,9 @@ pub async fn workload(
     args.validate()?;
     let http = Http::new(base, read, write)?;
     let start = Instant::now();
-    let started_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(crate::now_ms())
-        .ok_or("invalid system timestamp")?
-        .to_rfc3339();
-    let lower = crate::now_ms() - LOOKBACK_MS;
+    let started_at_ms = crate::now_ms();
+    let started_at = jiff::Timestamp::from_millisecond(started_at_ms)?.to_string();
+    let lower = started_at_ms - LOOKBACK_MS;
     let upper = lower + ((args.duration + WINDOW_TAIL_SECS) * MILLIS_PER_SEC_F64) as i64;
     let planned = (args.rate * args.duration / INDICES.len() as f64) as u64;
 
@@ -718,7 +717,7 @@ pub async fn workload(
     let latency_ms = |operation: &str, position: usize| latency_report(&stats, operation, position);
     Ok(json!({
         "started_at": started_at,
-        "started_at_ms": lower + LOOKBACK_MS,
+        "started_at_ms": started_at_ms,
         "planned_per_index": planned,
         "counts": stats.counts,
         "final_counts": counts,

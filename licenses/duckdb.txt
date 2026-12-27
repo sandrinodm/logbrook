@@ -1,4 +1,4 @@
-libduckdb-sys 1.20000.1: bundled source licenses
+libduckdb-sys 1.20001.0: bundled source licenses
 Upstream: https://github.com/duckdb/duckdb
 Revision: 8d78114e90a53823803660bf821f6073ac87da8c
 
