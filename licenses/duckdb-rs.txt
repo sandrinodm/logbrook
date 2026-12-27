@@ -1,4 +1,4 @@
-duckdb 1.20000.1: bundled source licenses
+duckdb 1.20001.0: bundled source licenses
 Upstream: https://github.com/duckdb/duckdb-rs
 Revision: e3b2d244c90e9074db5e4af635bad58ab469b672
 
