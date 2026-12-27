@@ -77,6 +77,16 @@ For container changes, follow the [container verification steps](docs/CONTAINER.
 - Keep lockfiles in sync with dependency changes. Exclude credentials, database files, build output, and local experiment results.
 - After dependency changes, regenerate and review the [third-party notices](licenses/README.md). CI checks that the distributed licenses match the lockfile.
 
+To check all four lockfiles locally, run OSV-Scanner 2.8.1 from the repository root. The command downloads the advisory databases before comparing the lockfiles.
+
+```sh
+osv-scanner scan source --offline --download-offline-databases \
+  --lockfile Cargo.lock --lockfile fuzz/Cargo.lock \
+  --lockfile ui/pnpm-lock.yaml --lockfile examples/pino-logger/package-lock.json
+```
+
+[osv-scanner.toml](osv-scanner.toml) records the temporary exception for the Chrono maintenance notice. Recheck it when upgrading DuckDB or Arrow.
+
 Logbrook is licensed under [MIT](LICENSE). Contributions are accepted under the same license.
 
 Maintainers publish versions, container images, and GitHub releases with the [release guide](docs/RELEASING.md).
